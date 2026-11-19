@@ -325,10 +325,108 @@ export default function AdminDashboard() {
   // --- HANDLERS ---
   const fetchData = useCallback(async () => {
     try {
+      // 1. Carga directa a Supabase (0 bytes en Vercel)
+      const [objRes, resRes, shiftsRes, gbRes, incRes] = await Promise.all([
+        supabase.from('objectives').select('*'),
+        supabase.from('resources').select('*'),
+        supabase.from('guard_shifts')
+          .select('id, checkin_time, operator_id, objective_id, status')
+          .is('checkout_time', null)
+          .order('checkin_time', { ascending: false }),
+        supabase.from('guard_book_entries')
+          .select('*')
+          .neq('entry_type', 'fichaje')
+          .order('created_at', { ascending: false })
+          .limit(100),
+        supabase.from('incidents')
+          .select('*')
+          .order('created_at', { ascending: false })
+          .limit(100)
+      ]);
+
+      if (objRes.data && resRes.data) {
+        const rawObjectives = (objRes.data || []).filter((o: any) => 
+          o.is_active !== false && 
+          o.status !== 'Inactivo' && 
+          o.status !== 'inactivo' && 
+          !o.deleted_at
+        );
+        const rawResources = resRes.data || [];
+
+        const objectives = rawObjectives.map((obj: any) => {
+          const assigned = rawResources.filter((r: any) => r.current_objective_id === obj.id);
+          return { ...obj, assigned_personnel: assigned };
+        });
+
+        const resourceMap = new Map<string, any>();
+        rawResources.forEach((r: any) => {
+          if (r.id) resourceMap.set(String(r.id), r);
+          if (r.assigned_to) resourceMap.set(String(r.assigned_to), r);
+          if (r.profile_id) resourceMap.set(String(r.profile_id), r);
+        });
+
+        const objectiveMap = new Map<string, any>();
+        rawObjectives.forEach((o: any) => {
+          if (o.id) objectiveMap.set(String(o.id), o);
+        });
+
+        const recentIncidentsFromGuardBook = (gbRes.data || []).map((inc: any) => {
+          const opId = inc.operator_id || inc.resource_id;
+          const matchedRes = opId ? resourceMap.get(String(opId)) : null;
+          const matchedObj = inc.objective_id ? objectiveMap.get(String(inc.objective_id)) : null;
+          return {
+            ...inc,
+            resource_id: opId,
+            operator_name: matchedRes?.name || inc.operator_name || null,
+            resource_name: matchedRes?.name || inc.resource_name || null,
+            objective_name: matchedObj?.name || inc.objective_name || null,
+            objective_address: matchedObj?.address || null,
+            latitude: inc.latitude,
+            longitude: inc.longitude,
+          };
+        });
+
+        const recentIncidentsFromRawIncidents = (incRes.data || []).map((inc: any) => {
+          const opId = inc.operator_id || inc.resource_id;
+          const matchedRes = opId ? resourceMap.get(String(opId)) : null;
+          const matchedObj = inc.objective_id ? objectiveMap.get(String(inc.objective_id)) : null;
+          return {
+            ...inc,
+            resource_id: opId,
+            operator_name: matchedRes?.name || inc.operator_name || null,
+            resource_name: matchedRes?.name || inc.resource_name || null,
+            objective_name: matchedObj?.name || inc.objective_name || null,
+            objective_address: matchedObj?.address || null,
+            urgency: inc.status === 'critica' || inc.status === 'crítica' ? 'critica' : 'normal',
+            latitude: inc.latitude,
+            longitude: inc.longitude,
+          };
+        });
+
+        const recentIncidents = [...recentIncidentsFromGuardBook, ...recentIncidentsFromRawIncidents]
+          .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
+          .slice(0, 100);
+
+        setData({
+          objectives,
+          resources: rawResources,
+          recentIncidents,
+          activeShifts: shiftsRes.data || []
+        });
+        return;
+      }
+
+      // Fallback de respaldo en caso de anomalía en la consulta directa
       const res = await api.dashboard.getMapData();
       setData(res);
     } catch (err) {
-      console.error("Error fetching map data:", err);
+      console.warn("Direct Supabase fetch fallback to API:", err);
+      try {
+        const res = await api.dashboard.getMapData();
+        setData(res);
+      } catch (apiErr) {
+        console.error("Error fetching map data:", apiErr);
+      }
     } finally {
       setLoading(false);
     }
@@ -899,9 +997,10 @@ export default function AdminDashboard() {
       })
       .subscribe();
 
+    // Sincronización de seguridad suave cada 5 minutos (0 bytes en Vercel, Realtime WebSocket actualiza en vivo al milisegundo)
     const interval = setInterval(() => {
       fetchData();
-    }, 60000); // 60 seconds background sync (Realtime WS pushes instant updates)
+    }, 300000);
 
     return () => {
       supabase.removeChannel(channel);

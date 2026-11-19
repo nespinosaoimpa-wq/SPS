@@ -191,7 +191,7 @@ export async function GET() {
       activeShifts: shiftsRes.data || []
     }, {
       headers: {
-        'Cache-Control': 'public, s-maxage=5, stale-while-revalidate=30',
+        'Cache-Control': 'public, s-maxage=30, stale-while-revalidate=60',
       }
     });
   } catch (error: any) {

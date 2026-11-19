@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { useParams } from 'next/navigation';
 import { 
   ArrowLeft, 
@@ -54,6 +54,31 @@ import { ObjectiveDocumentPanel } from './_components/ObjectiveDocumentPanel';
 import AssignmentHelperModal from '@/components/gerente/AssignmentHelperModal';
 
 
+class SafeMapBoundary extends React.Component<{ children: React.ReactNode }, { hasError: boolean, errorMsg: string }> {
+  constructor(props: any) {
+    super(props);
+    this.state = { hasError: false, errorMsg: '' };
+  }
+  static getDerivedStateFromError(error: any) {
+    return { hasError: true, errorMsg: error?.message || 'Error al cargar mapa' };
+  }
+  componentDidCatch(error: any) {
+    console.error('SafeMapBoundary caught error:', error);
+  }
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="w-full h-full min-h-[400px] bg-zinc-900 rounded-[2rem] flex flex-col items-center justify-center p-6 text-center text-white">
+          <MapPin size={32} className="text-[#D4AF37] mb-2 animate-pulse" />
+          <p className="text-xs font-black uppercase tracking-wider text-[#D4AF37]">Visualización Táctica en Espera</p>
+          <p className="text-[10px] text-zinc-400 font-mono mt-1 max-w-sm">{this.state.errorMsg}</p>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 export default function ObjectiveDetail() {
   const routeParams = useParams();
   const id = routeParams?.id as string | undefined;
@@ -65,6 +90,15 @@ export default function ObjectiveDetail() {
   const [error, setError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState('general');
   const [guardBook, setGuardBook] = useState<any[]>([]);
+
+  // Orden cronológico unificado (más reciente primero)
+  const sortedGuardBook = useMemo(() => {
+    return [...guardBook].sort((a: any, b: any) => {
+      const timeA = new Date(a.created_at || a.timestamp || 0).getTime();
+      const timeB = new Date(b.created_at || b.timestamp || 0).getTime();
+      return timeB - timeA;
+    });
+  }, [guardBook]);
   
   // Guard Book state
   const [newEntryContent, setNewEntryContent] = useState('');
@@ -795,16 +829,18 @@ export default function ObjectiveDetail() {
               </Card>
 
               <Card className="lg:col-span-2 overflow-hidden min-h-[400px] relative border border-zinc-200 shadow-sm rounded-[2rem] bg-white">
-                <MapView 
-                  objectives={objective?.latitude && objective?.longitude ? [objective] : []} 
-                  guards={resources}
-                  incidents={guardBook}
-                  center={mapCenter}
-                  zoom={16}
-                  className="w-full h-full"
-                  selectedObjectiveId={objective.id}
-                  tileStyle="standard"
-                />
+                <SafeMapBoundary>
+                  <MapView 
+                    objectives={objective?.latitude && objective?.longitude ? [objective] : []} 
+                    guards={resources}
+                    incidents={guardBook}
+                    center={mapCenter}
+                    zoom={16}
+                    className="w-full h-full"
+                    selectedObjectiveId={objective.id}
+                    tileStyle="standard"
+                  />
+                </SafeMapBoundary>
                 <div className="absolute top-6 right-6 z-10">
                   <div className="bg-white/90 backdrop-blur px-4 py-2 rounded-full border border-zinc-200 flex items-center gap-3 shadow-xl">
                     <div className="w-2.5 h-2.5 rounded-full bg-[#D4AF37] animate-pulse shadow-[0_0_10px_rgba(212,175,55,0.8)]" />
@@ -1144,24 +1180,31 @@ export default function ObjectiveDetail() {
           {activeTab === 'libro' && (
             <div className="space-y-6">
               {/* Header Action Bar */}
-              <div className="flex justify-between items-center bg-white p-4 rounded-2xl border border-zinc-200 shadow-sm">
+              <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center bg-white p-5 rounded-2xl border border-zinc-200 shadow-sm gap-4">
                 <div>
-                  <h3 className="text-sm font-black text-zinc-900 uppercase tracking-tight">Diario Táctico del Objetivo</h3>
-                  <p className="text-[10px] text-zinc-400 font-bold uppercase tracking-widest mt-0.5">{guardBook.length} novedades registradas en este puesto</p>
+                  <h3 className="text-sm font-black text-zinc-900 uppercase tracking-tight">Libro de Guardia · Nodo {objective?.name}</h3>
+                  <p className="text-[10px] text-zinc-400 font-bold uppercase tracking-widest mt-0.5">{sortedGuardBook.length} novedades registradas en este puesto</p>
                 </div>
-                <Button
-                  onClick={() => printGuardBookSheet(guardBook, {
-                    title: 'LIBRO DE GUARDIA INDIVIDUAL',
-                    companyName: '704 SISTEMA DE SEGURIDAD INTEGRAL',
-                    objectiveName: objective?.name || 'OBJETIVO SELECCIONADO',
-                    startDate: 'HISTÓRICO PUESTO',
-                    endDate: new Date().toLocaleDateString('es-AR')
-                  })}
-                  disabled={guardBook.length === 0}
-                  className="h-10 px-4 rounded-xl text-xs font-black uppercase tracking-widest gap-2 bg-zinc-900 text-white hover:bg-black transition-all shadow-md"
-                >
-                  <Printer size={15} className="text-[#D4AF37]" /> Imprimir Libro
-                </Button>
+                <div className="flex items-center gap-2.5 flex-wrap">
+                  <Link href="/gerente/libro">
+                    <Button variant="outline" className="h-10 px-4 rounded-xl text-xs font-black uppercase tracking-widest gap-2 bg-white text-zinc-700 hover:bg-zinc-50 border-zinc-200 shadow-sm transition-all">
+                      Ver Libro General <ChevronRight size={14} className="text-[#D4AF37]" />
+                    </Button>
+                  </Link>
+                  <Button
+                    onClick={() => printGuardBookSheet(sortedGuardBook, {
+                      title: 'LIBRO DE GUARDIA INDIVIDUAL',
+                      companyName: '704 SISTEMA DE SEGURIDAD INTEGRAL',
+                      objectiveName: objective?.name || 'OBJETIVO SELECCIONADO',
+                      startDate: 'HISTÓRICO PUESTO',
+                      endDate: new Date().toLocaleDateString('es-AR')
+                    })}
+                    disabled={sortedGuardBook.length === 0}
+                    className="h-10 px-4 rounded-xl text-xs font-black uppercase tracking-widest gap-2 bg-zinc-900 text-white hover:bg-black transition-all shadow-md"
+                  >
+                    <Printer size={15} className="text-[#D4AF37]" /> Imprimir Libro
+                  </Button>
+                </div>
               </div>
 
               {/* Formulario de Nueva Novedad */}
@@ -1210,13 +1253,16 @@ export default function ObjectiveDetail() {
                 </form>
               </Card>
 
-              {/* Listado de Entradas */}
+              {/* Listado de Entradas Unificado */}
               <Card className="overflow-hidden border-none shadow-2xl shadow-gray-200/30 rounded-3xl bg-white">
                 <div className="divide-y divide-zinc-100">
-                  {guardBook.length > 0 ? guardBook.map((entry: any) => {
+                  {sortedGuardBook.length > 0 ? sortedGuardBook.map((entry: any) => {
                     const operatorName = entry.resources?.name || entry.resource_name || 'Operativo Táctico';
                     const avatarUrl = entry.resources?.avatar_url || entry.resources?.avatar;
                     const isIncidence = entry.entry_type === 'incidente' || entry.entry_type === 'emergencia' || entry.urgency === 'critica';
+                    const dateObj = new Date(entry.created_at);
+                    const formattedDate = dateObj.toLocaleDateString('es-AR', { day: '2-digit', month: '2-digit', year: 'numeric' });
+                    const formattedTime = dateObj.toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
 
                     return (
                       <div key={entry.id} className="px-8 py-6 flex items-start gap-5 hover:bg-zinc-50/50 transition-colors">
@@ -1245,6 +1291,17 @@ export default function ObjectiveDetail() {
                                 {entry.entry_type.replace('_', ' ')}
                               </span>
 
+                              {entry.urgency && (
+                                <span className={cn(
+                                  "px-2.5 py-0.5 rounded-full text-[8px] font-black uppercase tracking-widest border",
+                                  entry.urgency === 'critica' || entry.urgency === 'alta'
+                                    ? "bg-red-50 text-red-600 border-red-200"
+                                    : "bg-zinc-100 text-zinc-600 border-zinc-200"
+                                )}>
+                                  {entry.urgency}
+                                </span>
+                              )}
+
                               {/* OPERATOR NAME BADGE */}
                               <span className="flex items-center gap-1.5 px-3 py-1 bg-zinc-100 text-zinc-900 border border-zinc-200 rounded-full text-[10px] font-black uppercase tracking-wider shadow-sm">
                                 <User size={13} className="text-[#D4AF37]" />
@@ -1252,8 +1309,9 @@ export default function ObjectiveDetail() {
                               </span>
                             </div>
 
-                            <span className="text-[10px] font-mono font-bold text-zinc-400">
-                              {new Date(entry.created_at).toLocaleString('es-AR')}
+                            <span className="text-[11px] font-mono font-bold text-zinc-500 flex items-center gap-1.5 shrink-0">
+                              <Clock size={12} className="text-zinc-400" />
+                              {formattedDate} · {formattedTime} hs
                             </span>
                           </div>
 
@@ -1262,8 +1320,16 @@ export default function ObjectiveDetail() {
                           </p>
 
                           {entry.image_url && (
-                            <div className="pt-2">
-                              <a href={entry.image_url} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1.5 text-[10px] font-black text-[#D4AF37] uppercase bg-amber-500/10 border border-amber-500/20 px-3 py-1 rounded-lg hover:bg-amber-500/20 transition-all">
+                            <div className="pt-3 flex items-center gap-3">
+                              <div className="relative group/img overflow-hidden rounded-xl border border-zinc-200 bg-zinc-50 shadow-sm transition-all hover:shadow-md h-16 w-16 shrink-0">
+                                <img 
+                                  src={entry.image_url} 
+                                  alt="Evidencia" 
+                                  className="h-full w-full object-cover cursor-zoom-in"
+                                  onClick={() => window.open(entry.image_url, '_blank')}
+                                />
+                              </div>
+                              <a href={entry.image_url} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1.5 text-[10px] font-black text-[#D4AF37] uppercase bg-amber-500/10 border border-amber-500/20 px-3 py-1.5 rounded-lg hover:bg-amber-500/20 transition-all">
                                 📷 Ver Fotografía Adjunta
                               </a>
                             </div>
@@ -1368,75 +1434,6 @@ export default function ObjectiveDetail() {
                   <div className="py-24 text-center bg-zinc-50 rounded-3xl border-2 border-dashed border-zinc-100">
                     <Clock size={48} className="text-zinc-200 mx-auto mb-4" strokeWidth={1} />
                     <p className="text-[10px] font-black text-zinc-400 uppercase tracking-widest italic">Sin registros de despliegue</p>
-                  </div>
-                )}
-              </div>
-            </div>
-          )}
-
-          {activeTab === 'libro' && (
-            <div className="space-y-4">
-              <div className="flex justify-between items-center px-4 mb-2">
-                <h3 className="text-[11px] font-black text-zinc-400 uppercase tracking-[0.2em]">Libro de Guardia - Nodo {objective.name}</h3>
-                <Link href="/gerente/libro">
-                  <Button variant="ghost" className="text-[9px] font-black uppercase tracking-widest text-[#D4AF37] hover:bg-[#D4AF37]/5">
-                    Ver Todo <ChevronRight size={12} className="ml-1" />
-                  </Button>
-                </Link>
-              </div>
-              <div className="grid grid-cols-1 gap-4">
-                {guardBook.length > 0 ? guardBook.map((entry: any) => (
-                  <div key={entry.id} className="bg-white border border-zinc-200 rounded-2xl p-6 hover:shadow-lg transition-all group">
-                    <div className="flex justify-between items-start mb-4">
-                      <div className="flex items-center gap-4">
-                        <div className="w-10 h-10 bg-zinc-50 rounded-xl flex items-center justify-center text-zinc-400 border border-zinc-100">
-                          {entry.entry_type === 'emergencia' ? <Zap size={18} className="text-red-500" /> : <FileText size={18} />}
-                        </div>
-                        <div>
-                          <p className="text-xs font-black text-zinc-900 uppercase tracking-tight">{entry.resources?.name || 'Operador'}</p>
-                          <p className="text-[9px] font-bold text-zinc-400 uppercase tracking-widest">
-                            {new Date(entry.created_at).toLocaleString('es-AR', { hour: '2-digit', minute: '2-digit' })} · {entry.entry_type.replace('_', ' ')}
-                          </p>
-                        </div>
-                      </div>
-                      <span className={cn(
-                        "px-2.5 py-1 rounded-full text-[8px] font-black uppercase tracking-widest border",
-                        entry.urgency === 'critica' ? "bg-red-50 text-red-600 border-red-100" : "bg-zinc-50 text-zinc-500 border-zinc-100"
-                      )}>
-                        {entry.urgency}
-                      </span>
-                    </div>
-                    <p className="text-sm text-zinc-700 font-semibold bg-zinc-50/50 p-4 rounded-xl border border-zinc-100 mb-4 italic">
-                      "{entry.content}"
-                    </p>
-                    
-                    {(entry.image_url || entry.audio_url) && (
-                      <div className="flex flex-wrap gap-4 mt-4 pt-4 border-t border-zinc-100">
-                        {entry.image_url && (
-                          <div className="relative group/img overflow-hidden rounded-xl border border-zinc-200 bg-zinc-50 shadow-sm transition-all hover:shadow-md h-24 w-24">
-                            <img 
-                              src={entry.image_url} 
-                              alt="Evidencia" 
-                              className="h-full w-full object-cover cursor-zoom-in"
-                              onClick={() => window.open(entry.image_url, '_blank')}
-                            />
-                          </div>
-                        )}
-                        {entry.audio_url && (
-                          <div className="flex-1 min-w-[200px] p-2.5 bg-blue-50/80 border border-blue-200 rounded-xl space-y-1">
-                            <p className="text-[9px] font-black text-blue-600 uppercase tracking-widest flex items-center gap-1">
-                              🎙️ Nota de Voz Adjunta
-                            </p>
-                            <audio controls src={entry.audio_url} className="h-8 w-full rounded-lg" />
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                )) : (
-                  <div className="py-24 text-center bg-zinc-50 rounded-3xl border-2 border-dashed border-zinc-100">
-                    <BookOpen size={48} className="text-zinc-200 mx-auto mb-4" strokeWidth={1} />
-                    <p className="text-[10px] font-black text-zinc-400 uppercase tracking-widest italic">Sin novedades registradas</p>
                   </div>
                 )}
               </div>

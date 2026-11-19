@@ -470,6 +470,37 @@ export default function MapView({
   onRelocationEnd,
   onDraftDragEnd,
 }: MapViewProps) {
+  // Diagnostic guard to pinpoint undefined components
+  const componentsToCheck: Record<string, any> = {
+    Map,
+    Marker,
+    Popup,
+    Source,
+    Layer,
+    NavigationControl,
+    FullscreenControl,
+    GeolocateControl,
+    GuardMarkerContent,
+    PanicAlertMarkerContent,
+    IncidentMarkerContent,
+    ObjectiveMarkerContent,
+    AnimatePresence,
+    'motion.div': motion?.div,
+    Shield, MapPin, AlertTriangle, User, Target, Layers, Car, UserX, DoorOpen, Package, Lightbulb, Zap, Navigation, Clock, Building2, CheckCircle2, Eye
+  };
+
+  for (const [name, comp] of Object.entries(componentsToCheck)) {
+    if (!comp) {
+      console.error(`[MapView Diagnostic] Element '${name}' is UNDEFINED!`);
+      return (
+        <div className="w-full h-full min-h-[350px] flex flex-col items-center justify-center p-6 bg-zinc-900 text-white rounded-2xl border border-red-500/30 text-center">
+          <p className="text-xs font-black uppercase text-amber-400">Diagnóstico de Mapa</p>
+          <p className="text-[11px] text-zinc-300 font-mono mt-2 bg-black/60 px-3 py-1.5 rounded border border-white/10">Elemento undefined: &apos;{name}&apos;</p>
+        </div>
+      );
+    }
+  }
+
   const mapRef = useRef<MapRef>(null);
   const [isMobile, setIsMobile] = useState(false);
   const [is3D, setIs3D] = useState(true); 

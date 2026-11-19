@@ -551,20 +551,7 @@ function UploadCard({
 
     setIsUploading(true);
     try {
-      const formData = new FormData();
-      formData.append('file', file);
-      
-      const res = await fetch('/api/upload', {
-        method: 'POST',
-        body: formData
-      });
-      
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        throw new Error(err.error || 'Error al subir el archivo');
-      }
-      
-      const data = await res.json();
+      const data = await uploadMediaDirect(file, file.name);
       if (onUpload && data.url) {
         onUpload(data.url, file.name);
       }

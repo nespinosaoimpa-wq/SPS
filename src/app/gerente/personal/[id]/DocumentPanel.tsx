@@ -2,6 +2,7 @@
 
 import React, { useState } from 'react';
 import { supabase } from '@/lib/supabase';
+import { uploadMediaDirect } from '@/lib/storage-direct';
 import { Button } from '@/components/ui/Button';
 import { 
   FileText, Plus, Trash2, Download, 
@@ -65,20 +66,7 @@ export function DocumentPanel({ operatorId, initialDocuments }: DocumentPanelPro
 
     setIsUploading(true);
     try {
-      const formData = new FormData();
-      formData.append('file', file);
-
-      const res = await fetch('/api/upload', {
-        method: 'POST',
-        body: formData
-      });
-
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        throw new Error(err.error || 'Error al subir el archivo');
-      }
-
-      const data = await res.json();
+      const data = await uploadMediaDirect(file, file.name);
       const nowIso = new Date().toISOString();
       const newDoc: Document = {
         id: typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).substring(2, 11),
