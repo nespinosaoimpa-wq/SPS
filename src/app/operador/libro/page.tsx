@@ -12,6 +12,7 @@ import { Button } from '@/components/ui/Button';
 import Link from 'next/link';
 import { useShift } from '@/components/providers/ShiftProvider';
 import { useAuth } from '@/components/providers/AuthProvider';
+import { useBook } from '@/lib/use-book-feed';
 import { supabase } from '@/lib/supabase';
 import { resolveOperatorProfileDirect } from '@/lib/profile-resolver';
 import { cn } from '@/lib/utils';
@@ -88,8 +89,6 @@ export default function GuardBookPage() {
     resolvedObjective?.name ||
     null;
 
-  const [entries,      setEntries]      = useState<any[]>([]);
-  const [loading,      setLoading]      = useState(true);
   const [searchQuery,  setSearchQuery]  = useState('');
   const [activeFilter, setActiveFilter] = useState<string>('all');
   const [filterDate,   setFilterDate]   = useState('');
@@ -101,120 +100,11 @@ export default function GuardBookPage() {
   const [submitError,  setSubmitError]  = useState<string | null>(null);
 
   // ── Fetch Entries ────────────────────────────────────────────────────────
-  const fetchEntries = async () => {
-    if (!objectiveId) {
-      setLoading(false);
-      return;
-    }
-    setLoading(true);
-    try {
-      let loadedEntries: any[] | null = null;
+  const {rows:filtered,refresh,loading,status,pager,hasMore}=useBook({
+    objective:objectiveId,from:filterDate,to:filterDate,
+    type:activeFilter==='all'?undefined:activeFilter,search:searchQuery.trim()
+  },false);
 
-      // 1. Intentar API con Service Role (combina libro e incidentes y enriquece nombres)
-      try {
-        const params = new URLSearchParams({ objective_id: objectiveId, limit: '200' });
-        if (filterDate) params.set('date', filterDate);
-
-        const apiRes = await fetch(`/api/guard-book?${params.toString()}`);
-        if (apiRes.ok) {
-          const apiData = await apiRes.json();
-          if (Array.isArray(apiData)) {
-            loadedEntries = apiData;
-          }
-        }
-      } catch (apiErr) {
-        console.warn('[GuardBook] API fetch warning, fallback to direct Supabase:', apiErr);
-      }
-
-      // 2. Direct Supabase Fallback (select * without broken join)
-      if (!loadedEntries) {
-        let query = supabase
-          .from('guard_book_entries')
-          .select('*')
-          .eq('objective_id', objectiveId)
-          .order('created_at', { ascending: false })
-          .limit(200);
-
-        if (filterDate) {
-          const startIso = new Date(`${filterDate}T00:00:00-03:00`).toISOString();
-          const endIso   = new Date(`${filterDate}T23:59:59.999-03:00`).toISOString();
-          query = query.gte('created_at', startIso).lte('created_at', endIso);
-        }
-
-        const { data: directData, error } = await query;
-        if (error) throw error;
-
-        // Enriquecer con nombres de recursos de forma segura
-        const raw = directData || [];
-        const opIds = Array.from(new Set(raw.map((e: any) => e.operator_id || e.resource_id).filter(Boolean)));
-        let resMap: Record<string, string> = {};
-        if (opIds.length > 0) {
-          try {
-            const { data: resList } = await supabase
-              .from('resources')
-              .select('id, name')
-              .in('id', opIds);
-            (resList || []).forEach((r: any) => {
-              resMap[r.id] = r.name;
-            });
-          } catch (e) {}
-        }
-
-        loadedEntries = raw.map((e: any) => {
-          const opId = e.operator_id || e.resource_id;
-          return {
-            ...e,
-            resources: {
-              name: resMap[opId] || (opId === resourceId ? (user?.email?.split('@')[0] || 'Mi Guardia') : null)
-            }
-          };
-        });
-      }
-
-      setEntries(loadedEntries || []);
-    } catch (err) {
-      console.error('[GuardBook] Fetch error:', err);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  useEffect(() => {
-    fetchEntries();
-
-    if (!objectiveId) return;
-
-    // Realtime — new entries appear instantly
-    const topic = `guard-book-operator-${objectiveId}`;
-    const existing = supabase.getChannels().find(c => c.topic === `realtime:${topic}`);
-    if (existing) {
-      supabase.removeChannel(existing);
-    }
-
-    const channel = supabase
-      .channel(topic)
-      .on('postgres_changes', {
-        event: '*',
-        schema: 'public',
-        table: 'guard_book_entries',
-        filter: `objective_id=eq.${objectiveId}`,
-      }, () => {
-        fetchEntries();
-      })
-      .on('postgres_changes', {
-        event: '*',
-        schema: 'public',
-        table: 'incidents',
-        filter: `objective_id=eq.${objectiveId}`,
-      }, () => {
-        fetchEntries();
-      })
-      .subscribe();
-
-    return () => { supabase.removeChannel(channel); };
-  }, [objectiveId, filterDate]);
-
-  // ── Submit new entry ─────────────────────────────────────────────────────
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newContent.trim() || !objectiveId) return;
@@ -237,25 +127,13 @@ export default function GuardBookPage() {
       if (dbErr) throw dbErr;
 
       setNewContent('');
-      await fetchEntries();
+      // El canal confirma el alta sin volver a descargar el historial.
     } catch (err: any) {
       setSubmitError(err.message || 'Error al guardar la novedad');
     } finally {
       setSubmitting(false);
     }
   };
-
-  // ── Filtered entries ────────────────────────────────────────────────────
-  const filtered = entries.filter((e) => {
-    const matchType = activeFilter === 'all' || e.entry_type === activeFilter;
-    const q = searchQuery.toLowerCase();
-    const matchQuery =
-      !q ||
-      e.content?.toLowerCase().includes(q) ||
-      e.resources?.name?.toLowerCase().includes(q);
-    const matchDate = !filterDate || (e.created_at && e.created_at.startsWith(filterDate));
-    return matchType && matchQuery && matchDate;
-  });
 
   return (
     <div
@@ -398,7 +276,7 @@ export default function GuardBookPage() {
             />
 
             <button
-              onClick={fetchEntries}
+              onClick={refresh}
               className={cn(
                 'h-11 w-11 flex items-center justify-center rounded-2xl border shrink-0',
                 theme === 'dark' ? 'bg-zinc-900 border-white/10 text-white' : 'bg-white border-gray-200 text-gray-900'
@@ -409,6 +287,8 @@ export default function GuardBookPage() {
           </div>
         </div>
 
+        {status}
+        {hasMore && !filtered.length && <p>Sin coincidencias en este tramo. Podés seguir buscando.</p>}
         {/* ── Entries Timeline ── */}
         <div className="space-y-3">
           {loading ? (
@@ -430,7 +310,7 @@ export default function GuardBookPage() {
                 No se detectó un objetivo asignado a tu cuenta. Contactá a tu supervisor o control operativo para vincular tu puesto.
               </p>
             </Card>
-          ) : filtered.length === 0 ? (
+          ) : status && filtered.length===0 ? null : filtered.length === 0 && !hasMore ? (
             <Card
               className={cn(
                 'p-12 text-center border-dashed rounded-3xl space-y-3',
@@ -453,7 +333,7 @@ export default function GuardBookPage() {
 
               return (
                 <motion.div
-                  key={entry.id}
+                  key={entry.source+'/'+entry.id}
                   initial={{ opacity: 0, y: 8 }}
                   animate={{ opacity: 1, y: 0 }}
                   className={cn(
@@ -511,6 +391,7 @@ export default function GuardBookPage() {
               );
             })
           )}
+          {pager}
         </div>
       </div>
     </div>

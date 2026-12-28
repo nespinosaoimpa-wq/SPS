@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
   BookOpen, Search, Download, Clock, User, MapPin, AlertTriangle,
@@ -8,7 +8,7 @@ import {
   RefreshCw, Building2, Filter, Globe, Printer
 } from 'lucide-react';
 import { Button } from '@/components/ui/Button';
-import { supabase } from '@/lib/supabase';
+import { useBook } from '@/lib/use-book-feed';
 import { cn } from '@/lib/utils';
 import DailyScorecard from '@/components/gerente/DailyScorecard';
 import { printGuardBookSheet } from '@/lib/printGuardBook';
@@ -89,6 +89,11 @@ function buildTacticalCSV(entries: any[], dateFilter: string) {
     'Operador', 'Rol', 'Descripción', 'Latitud', 'Longitud'
   ];
 
+  const cell=(v:unknown)=>{
+    const raw=String(v??'');
+    const safe=typeof v==='string' && /^[\s]*[=+@-]/.test(raw) ? "'"+raw : raw;
+    return '"'+safe.replace(/"/g,'""')+'"';
+  };
   const rows = entries.map(e => [
     new Date(e.created_at).toLocaleString('es-AR'),
     TYPE_CONFIG[e.entry_type]?.label || e.entry_type || 'Evento',
@@ -97,10 +102,10 @@ function buildTacticalCSV(entries: any[], dateFilter: string) {
     e.objectives?.address || '',
     e.resources?.name || e.resource_id || 'Sin identificar',
     e.resources?.role || '',
-    `"${(e.content || '').replace(/"/g, '""')}"`,
+    e.content || '',
     e.latitude ?? '',
     e.longitude ?? '',
-  ].join(','));
+  ].map(cell).join(','));
 
   const footer = [
     '',
@@ -110,7 +115,7 @@ function buildTacticalCSV(entries: any[], dateFilter: string) {
     '========================================================',
   ].join('\n');
 
-  return header + [cols.join(','), ...rows].join('\n') + footer;
+  return header + '\n' + [cols.join(','), ...rows].join('\n') + '\n' + footer;
 }
 
 // ─── Duración de Abandono ───────────────────────────────────────────
@@ -144,12 +149,9 @@ function AbandonDuration({ seconds }: { seconds?: number | null }) {
 
 // ─── Main Page ────────────────────────────────────────────────────────────────
 export default function GuardBookPage() {
-  const [entries, setEntries] = useState<any[]>([]);
-  const [loading, setLoading] = useState(true);
   const [searchTerm, setSearchTerm] = useState('');
   const [filterType, setFilterType] = useState('all');
   const [filterObjective, setFilterObjective] = useState('all');
-  const [objectives, setObjectives] = useState<any[]>([]);
   const [startDate, setStartDate] = useState<string>(() => {
     const d = new Date();
     d.setDate(1); // First day of current month
@@ -158,81 +160,41 @@ export default function GuardBookPage() {
   const [endDate, setEndDate] = useState<string>(() => new Date().toISOString().split('T')[0]);
   const [dateFilterMode, setDateFilterMode] = useState<'range' | 'all'>('all');
 
-  const fetchEntries = async () => {
-    try {
-      setLoading(true);
-      const params = new URLSearchParams();
-      params.set('limit', '500');
+  const {rows:filteredEntries,loading,objectives,refresh,report,exporting,status,pager,hasMore}=useBook({
+    objective:filterObjective==='all'?undefined:filterObjective,
+    from:dateFilterMode==='range'?startDate:undefined,
+    to:dateFilterMode==='range'?endDate:undefined,
+    type:filterType==='all'?undefined:filterType,
+    search:searchTerm.trim()
+  },true);
 
-      const [entriesRes, objRes] = await Promise.all([
-        fetch(`/api/guard-book?${params}`).then(r => r.json()),
-        fetch('/api/objectives').then(r => r.json()),
-      ]);
-
-      setEntries(Array.isArray(entriesRes) ? entriesRes : []);
-      setObjectives(Array.isArray(objRes) ? objRes : []);
-    } catch (err) {
-      console.error('Error fetching guard book:', err);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  useEffect(() => {
-    fetchEntries();
-
-    const channel = supabase
-      .channel('libro-gerente-realtime')
-      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'guard_book_entries' }, async () => {
-        fetchEntries();
-      })
-      .subscribe();
-
-    return () => { supabase.removeChannel(channel); };
-  }, []);
-
-  const filteredEntries = useMemo(() => entries.filter(e => {
-    const q = searchTerm.toLowerCase();
-    const matchSearch = !q ||
-      (e.content?.toLowerCase() || '').includes(q) ||
-      (e.resources?.name?.toLowerCase() || '').includes(q) ||
-      (e.objectives?.name?.toLowerCase() || '').includes(q);
-    const matchType = filterType === 'all' || e.entry_type === filterType;
-    const matchObjective = filterObjective === 'all' || e.objective_id === filterObjective || e.objectives?.id === filterObjective;
-
-    let matchDate = true;
-    if (dateFilterMode === 'range') {
-      const entryDate = new Date(e.created_at).toISOString().split('T')[0];
-      if (startDate && entryDate < startDate) matchDate = false;
-      if (endDate && entryDate > endDate) matchDate = false;
-    }
-
-    return matchSearch && matchType && matchObjective && matchDate;
-  }), [entries, searchTerm, filterType, filterObjective, dateFilterMode, startDate, endDate]);
-
-  const handleExport = () => {
-    const csv = buildTacticalCSV(filteredEntries, `${startDate}_al_${endDate}`);
+  const handleExport = () => report(filteredEntries=>{
+    const csv = buildTacticalCSV(filteredEntries, dateFilterMode==='all'?'Histórico completo':`${startDate}_al_${endDate}`);
     const blob = new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `REPORTE_LIBRO_GUARDIA_704_${startDate}_al_${endDate}.csv`;
+    a.download = `REPORTE_LIBRO_GUARDIA_704_${dateFilterMode==='all'?'historico':startDate+'_al_'+endDate}.csv`;
     a.click();
     URL.revokeObjectURL(url);
-  };
+  });
 
   const handlePrint = () => {
     const objName = filterObjective === 'all' 
       ? 'TODOS LOS OBJETIVOS OPERATIVOS' 
       : (objectives.find(o => o.id === filterObjective)?.name || 'OBJETIVO SELECCIONADO');
 
-    printGuardBookSheet(filteredEntries, {
+    const popup=window.open('','_blank','width=950,height=750');
+    if (!popup) {window.alert('Habilitá ventanas emergentes para imprimir.');return}
+    popup.opener=null;
+    popup.document.body.textContent='Preparando el informe completo…';
+    void report(rows=>printGuardBookSheet(rows, {
       title: 'LIBRO DE GUARDIA GENERAL',
       companyName: '704 SISTEMA DE SEGURIDAD INTEGRAL',
       objectiveName: objName,
       startDate: dateFilterMode === 'all' ? 'HISTÓRICO COMPLETO' : startDate,
       endDate: dateFilterMode === 'all' ? 'ACTUAL' : endDate
-    });
+    },popup),popup);
   };
 
   return (
@@ -249,7 +211,7 @@ export default function GuardBookPage() {
             <div className="flex items-center gap-2 mt-0.5">
               <span className="w-2 h-2 bg-[#D4AF37] rounded-full animate-pulse inline-block" />
               <span className="text-[11px] font-black text-zinc-600 uppercase tracking-widest">
-                {filteredEntries.length} registros operativos auditados en vivo
+                {filteredEntries.length} registros visibles
               </span>
             </div>
           </div>
@@ -320,19 +282,19 @@ export default function GuardBookPage() {
             </div>
           )}
 
-          <button onClick={fetchEntries} className="h-10 w-10 flex items-center justify-center rounded-xl border border-zinc-200 bg-white text-zinc-900 hover:bg-zinc-50 transition-all shadow-sm">
+          <button onClick={refresh} className="h-10 w-10 flex items-center justify-center rounded-xl border border-zinc-200 bg-white text-zinc-900 hover:bg-zinc-50 transition-all shadow-sm">
             <RefreshCw size={16} />
           </button>
           
           <button
-            onClick={handlePrint}
+            disabled={loading || exporting} onClick={handlePrint}
             className="h-10 px-4 rounded-xl text-xs font-black uppercase tracking-widest gap-2 bg-zinc-900 text-white hover:bg-black transition-all flex items-center justify-center shadow-md"
           >
             <Printer size={15} className="text-[#D4AF37]" /> Imprimir / PDF
           </button>
 
           <button
-            onClick={handleExport}
+            disabled={loading || exporting} onClick={handleExport}
             className="h-10 px-4 rounded-xl text-xs font-black uppercase tracking-widest gap-2 bg-[#D4AF37] text-zinc-950 hover:bg-[#b8952b] transition-all flex items-center justify-center shadow-md"
           >
             <Download size={15} /> Excel
@@ -341,7 +303,10 @@ export default function GuardBookPage() {
       </div>
 
       {/* ─── Daily Scorecard ─── */}
-      <DailyScorecard entries={entries} totalObjectives={objectives.length} />
+      {status}
+      {exporting && <p role="status">Preparando todas las páginas del filtro…</p>}
+      <p className="text-xs font-semibold">Indicadores de los registros cargados. La exportación incluye todas las páginas del filtro.</p>
+      <DailyScorecard entries={filteredEntries} totalObjectives={objectives.length} />
 
       {/* ─── Filters ─── */}
       <div className="flex flex-col sm:flex-row gap-3 bg-white p-3 rounded-2xl border border-zinc-200 shadow-sm">
@@ -391,12 +356,12 @@ export default function GuardBookPage() {
             <div className="w-8 h-8 border-3 border-zinc-200 border-t-[#D4AF37] rounded-full animate-spin" />
             <p className="text-xs font-black text-zinc-400 uppercase tracking-widest">Sincronizando entradas de guardia...</p>
           </div>
-        ) : filteredEntries.length === 0 ? (
+        ) : status && filteredEntries.length===0 ? null : filteredEntries.length === 0 ? (
           <div className="bg-white rounded-2xl p-16 text-center border border-zinc-200 border-dashed space-y-4">
             <BookOpen size={44} className="text-zinc-300 mx-auto" />
             <div>
-              <h3 className="text-base font-black text-zinc-900 uppercase tracking-tight">Sin registros en esta fecha</h3>
-              <p className="text-zinc-500 text-xs font-semibold mt-1">No hay entradas para el filtro de fecha actual ({dateFilterMode === 'all' ? 'Todo' : `${startDate} a ${endDate}`}).</p>
+              <h3 className="text-base font-black text-zinc-900 uppercase tracking-tight">{hasMore ? 'Sin coincidencias en este tramo' : 'Sin registros para estos filtros'}</h3>
+              {hasMore && <p>Continuá la búsqueda en los registros anteriores.</p>}
             </div>
             {dateFilterMode !== 'all' && (
               <button
@@ -416,7 +381,7 @@ export default function GuardBookPage() {
 
               return (
                 <motion.div
-                  key={e.id}
+                  key={e.source+'/'+e.id}
                   initial={{ opacity: 0, y: 8 }}
                   animate={{ opacity: 1, y: 0 }}
                   className="bg-white border border-zinc-200 shadow-sm rounded-2xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 hover:border-[#D4AF37]/40 transition-all"
@@ -450,7 +415,7 @@ export default function GuardBookPage() {
                           <p className="text-[10px] font-black text-blue-600 uppercase tracking-widest flex items-center gap-1">
                             🎙️ Nota de Voz Adjunta
                           </p>
-                          <audio controls src={e.audio_url} className="h-9 w-full max-w-xs rounded-xl shadow-sm border border-blue-200 bg-blue-50/50" />
+                          <audio preload="none" controls src={e.audio_url} className="h-9 w-full max-w-xs rounded-xl shadow-sm border border-blue-200 bg-blue-50/50" />
                         </div>
                       )}
                     </div>
@@ -469,6 +434,7 @@ export default function GuardBookPage() {
             })}
           </div>
         )}
+        {pager}
       </div>
     </div>
   );

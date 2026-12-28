@@ -6,7 +6,8 @@ export interface PrintGuardBookOptions {
   endDate?: string;
 }
 
-export function printGuardBookSheet(entries: any[], options: PrintGuardBookOptions = {}) {
+export function printGuardBookSheet(entries: any[], options: PrintGuardBookOptions = {}, target?:Window) {
+  const escapeText=(v:unknown)=>String(v).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
   const companyName = options.companyName || 'SISTEMA INTEGRAL DE SEGURIDAD';
   const title = options.title || 'HOJA OFICIAL DE LIBRO DE GUARDIA';
   const objectiveName = options.objectiveName || 'TODOS LOS OBJETIVOS OPERATIVOS';
@@ -34,11 +35,11 @@ export function printGuardBookSheet(entries: any[], options: PrintGuardBookOptio
       <tr style="border-bottom: 1px solid #e4e4e7; font-size: 11px;">
         <td style="padding: 8px; font-weight: bold; text-align: center;">${index + 1}</td>
         <td style="padding: 8px; white-space: nowrap; font-family: monospace; font-weight: bold;">${dateStr}</td>
-        <td style="padding: 8px; font-weight: bold; text-transform: uppercase;">${objName}</td>
-        <td style="padding: 8px; font-weight: bold; text-transform: uppercase;">${operator}</td>
-        <td style="padding: 8px; text-align: center;"><span style="background: #f4f4f5; padding: 2px 6px; border-radius: 4px; font-size: 9px; font-weight: 800;">${typeLabel}</span></td>
-        <td style="padding: 8px; text-align: center; color: ${urgencyColor}; font-weight: 800; font-size: 9px;">${urgency}</td>
-        <td style="padding: 8px; font-weight: 500; font-style: italic;">"${content}"</td>
+        <td style="padding: 8px; font-weight: bold; text-transform: uppercase;">${escapeText(objName)}</td>
+        <td style="padding: 8px; font-weight: bold; text-transform: uppercase;">${escapeText(operator)}</td>
+        <td style="padding: 8px; text-align: center;"><span style="background: #f4f4f5; padding: 2px 6px; border-radius: 4px; font-size: 9px; font-weight: 800;">${escapeText(typeLabel)}</span></td>
+        <td style="padding: 8px; text-align: center; color: ${urgencyColor}; font-weight: 800; font-size: 9px;">${escapeText(urgency)}</td>
+        <td style="padding: 8px; font-weight: 500; font-style: italic;">"${escapeText(content)}"</td>
       </tr>
     `;
   }).join('');
@@ -47,7 +48,7 @@ export function printGuardBookSheet(entries: any[], options: PrintGuardBookOptio
     <!DOCTYPE html>
     <html>
       <head>
-        <title>${title} - ${now}</title>
+        <title>${escapeText(title)} - ${now}</title>
         <style>
           @page { size: A4 portrait; margin: 15mm; }
           body { font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; color: #18181b; margin: 0; padding: 0; background: #ffffff; }
@@ -66,8 +67,8 @@ export function printGuardBookSheet(entries: any[], options: PrintGuardBookOptio
       <body>
         <div class="header">
           <div>
-            <div class="company">${companyName}</div>
-            <h1 class="title">${title}</h1>
+            <div class="company">${escapeText(companyName)}</div>
+            <h1 class="title">${escapeText(title)}</h1>
           </div>
           <div style="text-align: right; font-size: 10px; font-weight: bold; color: #71717a;">
             EMISIÓN: ${now} HS
@@ -77,11 +78,11 @@ export function printGuardBookSheet(entries: any[], options: PrintGuardBookOptio
         <div class="meta-grid">
           <div class="meta-item">
             <strong>Puesto / Objetivo</strong>
-            <span>${objectiveName}</span>
+            <span>${escapeText(objectiveName)}</span>
           </div>
           <div class="meta-item">
             <strong>Rango Auditado</strong>
-            <span>${startDate} al ${endDate}</span>
+            <span>${escapeText(startDate)} al ${escapeText(endDate)}</span>
           </div>
           <div class="meta-item">
             <strong>Total Novedades</strong>
@@ -130,7 +131,7 @@ export function printGuardBookSheet(entries: any[], options: PrintGuardBookOptio
     </html>
   `;
 
-  const printWindow = window.open('', '_blank', 'width=950,height=750');
+  const printWindow = target || window.open('', '_blank', 'width=950,height=750');
   if (printWindow) {
     printWindow.document.write(htmlContent);
     printWindow.document.close();
