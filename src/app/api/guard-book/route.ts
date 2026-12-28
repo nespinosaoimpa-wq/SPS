@@ -80,11 +80,11 @@ export async function GET(request: Request) {
       try {
         const { data: resources } = await supabase
           .from('resources')
-          .select('id, name, avatar_url, role')
+          .select('id, name, role')
           .in('id', operatorIds);
 
         (resources || []).forEach((r: any) => {
-          resourceMap[r.id] = r;
+          resourceMap[r.id] = {id:r.id, name:r.name, role:r.role, avatar_url:null};
         });
       } catch (err) {
         console.warn('[GUARD_BOOK] resources lookup warning:', err);
@@ -170,7 +170,7 @@ export async function GET(request: Request) {
 
     return NextResponse.json(enriched, {
       headers: {
-        'Cache-Control': 'public, s-maxage=5, stale-while-revalidate=30',
+        'Cache-Control': 'private, no-store',
       },
     });
   } catch (error: any) {
