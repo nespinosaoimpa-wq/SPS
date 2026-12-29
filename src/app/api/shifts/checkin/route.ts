@@ -1,232 +1,70 @@
-import { createServiceClient } from '@/lib/supabase-server';
-import { NextResponse } from 'next/server';
+import {accountClient,linkedAccount,personalRole} from '@/lib/operator-account';
+import {checkPosition} from '@/lib/checkin-location';
+import {uuid} from '@/lib/book-feed';
 
-export async function POST(request: Request) {
+const reply=(body:unknown,status=200)=>Response.json(body,{status,headers:{'Cache-Control':'private, no-store'}});
+const fail=(message:string,status=503)=>reply({message},status);
+const fields='id,operator_id,resource_id,objective_id,checkin_time,checkin_within_geofence';
+
+export async function POST(request:Request){
+  const token=request.headers.get('authorization')?.match(/^Bearer (\S+)$/i)?.[1];
+  if(!token) return fail('Ingresá con tu cuenta personal.',401);
+  const input=await request.json().catch(()=>null);
+  if(!uuid(input?.objective_id) || !uuid(input?.attemptId))
+    return fail('Revisá los datos del fichaje.',400);
   try {
-    const { operator_id, email, objective_id, latitude, longitude, accuracy = 0 } = await request.json();
-
-    const supabase = createServiceClient();
-
-    // 1. Resolve the resource record — ALWAYS use resources.id for guard_shifts
-    const isUUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(operator_id);
-
-    let resourceRecord: any = null;
-
-    // First try to find by exact ID or assigned_to (UUID check)
-    if (isUUID) {
-      const { data: byId } = await supabase
-        .from('resources')
-        .select('id, assigned_to, email, name, role, status, current_objective_id')
-        .or(`id.eq.${operator_id},assigned_to.eq.${operator_id}`)
-        .order('status', { ascending: true })
-        .limit(1)
-        .maybeSingle();
-      
-      if (byId) {
-        resourceRecord = byId;
-      }
+    const db=accountClient(token);
+    const {data:{user},error}=await db.auth.getUser(token);
+    if(error || !user) return fail('No se pudo verificar la sesión.',401);
+    const actor=await linkedAccount(db,user);
+    if(!actor || personalRole(actor)!=='operador' || actor.current_objective_id!==input.objective_id)
+      return fail('El objetivo no coincide con tu legajo. Consultá con gerencia.',403);
+    const objective_id=actor.current_objective_id;
+    const {data:site,error:siteError}=await db.from('objectives')
+      .select('latitude,longitude,geofence_radius_meters').eq('id',objective_id).maybeSingle();
+    if(siteError || !site) return fail('No se pudo verificar la geocerca.');
+    const result=checkPosition(input,site);
+    if(result.status==='configuration') return fail('Gerencia debe revisar la ubicación y el radio del objetivo.',409);
+    if(result.status==='retry') return fail('Necesitamos una ubicación reciente y más precisa. Verificá el GPS y la hora del teléfono.',422);
+    if(result.status==='outside') return reply({
+      error:'FUERA DE RANGO',message:'Estás a '+Math.ceil(result.distance)+' m del centro. Radio permitido de '+result.radius+' m.',
+      targetRadius:result.radius,isWithinGeofence:false
+    },403);
+    const meta={resource_id:actor.id,objectiveLocation:{lat:site.latitude,lng:site.longitude},geofenceRadius:result.radius};
+    const {data:open,error:lookup}=await db.from('guard_shifts').select(fields)
+      .in('operator_id',[actor.id,user.id]).in('status',['activo','active']).is('checkout_time',null).limit(2);
+    if(lookup || !open) return fail('No se pudo comprobar el turno anterior.');
+    if(open.length){
+      const previous=open[0];
+      if(open.length!==1 || previous.objective_id!==objective_id ||
+        (previous.resource_id && ![actor.id,user.id].includes(previous.resource_id)) ||
+        !previous.checkin_time || !Number.isFinite(Date.parse(previous.checkin_time)))
+        return fail('Hay un turno pendiente de revisión. Consultá con supervisión.',409);
+      return reply({...meta,shift:previous,isWithinGeofence:previous.checkin_within_geofence,
+        warning:'Se recuperó tu turno abierto. No se registró otra entrada.'});
     }
-
-    // If not resolved by direct ID, search by email
-    if (!resourceRecord && email) {
-      // First try to find an active resource with this email
-      const { data: activeByEmail } = await supabase
-        .from('resources')
-        .select('id, assigned_to, email, name, role, status, current_objective_id')
-        .ilike('email', email.trim())
-        .neq('status', 'baja')
-        .limit(1)
-        .maybeSingle();
-
-      if (activeByEmail) {
-        resourceRecord = activeByEmail;
-      } else {
-        // If no active resource, try to find a de-activated (baja) resource with this email
-        const { data: inactiveByEmail } = await supabase
-          .from('resources')
-          .select('id, assigned_to, email, name, role, status, current_objective_id')
-          .ilike('email', email.trim())
-          .limit(1)
-          .maybeSingle();
-        
-        if (inactiveByEmail) {
-          resourceRecord = inactiveByEmail;
-        }
-      }
-    }
-
-    if (resourceRecord) {
-      if (resourceRecord.status === 'baja') {
-        return NextResponse.json({ 
-          error: 'ACCESO DENEGADO',
-          message: 'Tu legajo se encuentra de baja en el sistema. Consulta con administración.' 
-        }, { status: 403 });
-      }
-      // Auto-link Auth UUID ↔ resource if not yet linked
-      if (isUUID && resourceRecord.assigned_to !== operator_id) {
-        await supabase.from('resources').update({ assigned_to: operator_id }).eq('id', resourceRecord.id);
-      }
-    } else {
-      return NextResponse.json({ 
-        error: 'SIN OBJETIVO ASIGNADO',
-        message: 'No estás registrado como recurso activo en la plataforma. Consulta con administración.' 
-      }, { status: 400 });
-    }
-
-    // 2. Determine effective Objective ID (Strict database check)
-    const effectiveObjectiveId = resourceRecord?.current_objective_id || (objective_id && objective_id !== 'null' ? objective_id : null);
-
-    // STRICT CHECK: An operator MUST be assigned to an objective to check in!
-    if (!effectiveObjectiveId) {
-      return NextResponse.json({
-        error: 'SIN OBJETIVO ASIGNADO',
-        message: 'No tienes ningún objetivo asignado para fichar entrada. Solicita a un gerente que te vincule a un objetivo.'
-      }, { status: 400 });
-    }
-
-    // 3. Fetch Objective specific radius & location
-    let targetRadius = 70;
-    let objectiveLocation: { lat: number, lng: number } | null = null;
-    try {
-      const { data: objective } = await supabase
-        .from('objectives')
-        .select('geofence_radius_meters, latitude, longitude')
-        .eq('id', effectiveObjectiveId)
-        .maybeSingle();
-      if (objective?.geofence_radius_meters) targetRadius = objective.geofence_radius_meters;
-      if (objective?.latitude) objectiveLocation = { lat: objective.latitude, lng: objective.longitude };
-    } catch (e) {}
-
-    // 4. Verify Geofence (DYNAMIC TOLERANCE: Radio + Accuracy)
-    let isWithinGeofence = true;
-    let distanceToObjective = 0;
-    
-    if (objectiveLocation) {
-      // Calculate real distance using Haversine
-      const R = 6371e3; // meters
-      const φ1 = latitude * Math.PI / 180;
-      const φ2 = objectiveLocation.lat * Math.PI / 180;
-      const Δφ = (objectiveLocation.lat - latitude) * Math.PI / 180;
-      const Δλ = (objectiveLocation.lng - longitude) * Math.PI / 180;
-
-      const a = Math.sin(Δφ / 2) * Math.sin(Δφ / 2) +
-                Math.cos(φ1) * Math.cos(φ2) *
-                Math.sin(Δλ / 2) * Math.sin(Δλ / 2);
-      const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-      distanceToObjective = R * c;
-
-      // FORMULA: Distance <= (Target Radius + Accuracy)
-      const dynamicTolerance = targetRadius + (accuracy || 0);
-      isWithinGeofence = distanceToObjective <= dynamicTolerance;
-      
-      // STRICT BLOCK: Geofence enforcement
-      if (!isWithinGeofence) {
-        return NextResponse.json({ 
-          error: 'FUERA DE RANGO',
-          message: `Estás a ${Math.round(distanceToObjective)}m. El radio permitido es ${targetRadius}m (+${Math.round(accuracy || 0)}m de margen por precisión GPS).`,
-          isWithinGeofence: false,
-          targetRadius,
-          distance: Math.round(distanceToObjective),
-          accuracy
-        }, { status: 403 });
-      }
-    }
-
-    // CRITICAL: Always use a valid UUID for guard_shifts.operator_id
-    const finalResourceId = resourceRecord.id;
-
-    // 3.5 Prevent Duplicate Active Shifts
-    const { data: existingActiveShift } = await supabase
-      .from('guard_shifts')
-      .select('*')
-      .eq('operator_id', finalResourceId)
-      .eq('status', 'activo')
-      .maybeSingle();
-
-    if (existingActiveShift) {
-      // Si ya hay un turno activo, devolverlo sin crear otro
-      return NextResponse.json({
-        shift: existingActiveShift,
-        resource_id: finalResourceId,
-        isWithinGeofence: existingActiveShift.checkin_within_geofence,
-        objectiveLocation,
-        geofenceRadius: targetRadius,
-        warning: 'Turno recuperado (ya tenías un turno activo).'
-      });
-    }
-
-    // 4. Create the shift record
-    const { data: shift, error: shiftError } = await supabase
-      .from('guard_shifts')
-      .insert({
-        operator_id: finalResourceId,
-        objective_id: effectiveObjectiveId,
-        checkin_time: new Date().toISOString(),
-        checkin_latitude: latitude,
-        checkin_longitude: longitude,
-        status: 'activo',
-        checkin_within_geofence: isWithinGeofence,
+    const {latitude,longitude}=input;
+    const stamp=new Date().toISOString();
+    const {data:shift,error:creation}=await db.from('guard_shifts').insert({
+      id:input.attemptId,operator_id:actor.id,resource_id:actor.id,objective_id,
+      checkin_time:stamp,checkin_latitude:latitude,checkin_longitude:longitude,
+      status:'activo',checkin_within_geofence:true
+    }).select(fields).single();
+    if(creation || !shift) return fail('No se confirmó la entrada. Verificá el turno antes de reintentar.');
+    // No duplicar la entrada si falla una escritura secundaria.
+    const writes=await Promise.allSettled([
+      db.from('resources').update({latitude,longitude,status:'activo',current_shift_id:shift.id,last_gps_update:stamp})
+        .eq('id',actor.id).eq('assigned_to',user.id).eq('current_objective_id',objective_id).select('id').single(),
+      db.from('guard_book_entries').insert({
+        objective_id,operator_id:actor.id,resource_id:actor.id,entry_type:'fichaje',
+        content:'INICIO DE TURNO — Entrada registrada dentro de la geocerca.',
+        latitude,longitude,urgency:'normal'
       })
-      .select()
-      .single();
-
-    if (shiftError) {
-      console.error('[CHECKIN] Shift insert error:', shiftError);
-      throw shiftError;
-    }
-
-    // 5. Update resource: set active, link shift and objective
-    await supabase
-      .from('resources')
-      .update({
-        latitude,
-        longitude,
-        status: 'activo',
-        current_objective_id: effectiveObjectiveId,
-        current_shift_id: shift.id,
-        last_gps_update: new Date().toISOString(),
-      })
-      .eq('id', finalResourceId);
-
-    // 6. Update objective: mark as covered
-    if (effectiveObjectiveId) {
-      await supabase
-        .from('objectives')
-        .update({
-          manned_status: 'Cubierto',
-          current_operator_id: finalResourceId
-        })
-        .eq('id', effectiveObjectiveId);
-    }
-
-    // 7. Auto-insert check-in log in guard book
-    if (finalResourceId && effectiveObjectiveId) {
-      await supabase.from('guard_book_entries').insert({
-        objective_id: effectiveObjectiveId,
-        operator_id: finalResourceId,
-        entry_type: 'fichaje',
-        content: `INICIO DE TURNO — Operador fichó la entrada${isWithinGeofence ? '' : ' ⚠️ FUERA DE GEOCERCA'}`,
-        latitude,
-        longitude,
-        urgency: isWithinGeofence ? 'normal' : 'alta',
-      });
-    }
-
-    return NextResponse.json({
-      shift,
-      resource_id: finalResourceId,
-      isWithinGeofence,
-      objectiveLocation,
-      geofenceRadius: targetRadius,
-      warning: !isWithinGeofence ? `Ubicación fuera del radio de ${targetRadius}m` : null
-    });
-  } catch (error: any) {
-    console.error(JSON.stringify({
-      level: 'error',
-      context: 'CHECKIN_API',
-      message: error.message || 'Internal Server Error',
-      stack: error.stack
-    }));
-    return NextResponse.json({ error: error.message || 'Internal Server Error' }, { status: 500 });
+    ]);
+    const incomplete=writes.some(r=>r.status==='rejected'||r.value.error);
+    return reply({...meta,shift,isWithinGeofence:true,warning:incomplete?
+      'Entrada registrada. Avisá a supervisión para verificar el legajo y el libro. No repitas el fichaje.':null});
+  } catch {
+    return fail('No se pudo confirmar el fichaje. Revisá la conexión y el turno.');
   }
 }

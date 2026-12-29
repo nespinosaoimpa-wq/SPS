@@ -138,7 +138,7 @@ export class GPSTracker {
       const { supabase } = await import('./supabase');
       const { data, error } = await supabase
         .from('objectives')
-        .select('latitude, longitude, geofence_radius')
+        .select('latitude, longitude, geofence_radius_meters')
         .eq('id', this.objectiveId)
         .single();
       
@@ -146,12 +146,11 @@ export class GPSTracker {
         if (data.latitude && data.longitude) {
           this.objectiveLocation = { lat: Number(data.latitude), lng: Number(data.longitude) };
         }
-        if (data.geofence_radius) {
-          this.geofenceRadius = Number(data.geofence_radius);
+        if (data.geofence_radius_meters) {
+          this.geofenceRadius = Number(data.geofence_radius_meters);
         } else if (!this.geofenceRadius) {
           this.geofenceRadius = 100;
         }
-        console.log(`[704 GPS] Dynamic Geofence loaded: ${this.objectiveLocation?.lat}, ${this.objectiveLocation?.lng} (r: ${this.geofenceRadius}m)`);
       }
     } catch (e) {
       if (!this.geofenceRadius) this.geofenceRadius = 100;
@@ -196,6 +195,7 @@ export class GPSTracker {
 
     // 1. Acquire Wake Lock & Setup Reliability Listeners
     await this.acquireWakeLock();
+    if (!this.isRunning) return;
     this.setupVideoFallback();
 
     if (typeof document !== 'undefined') {
@@ -257,7 +257,9 @@ export class GPSTracker {
   private async acquireWakeLock() {
     if ('wakeLock' in navigator && this.isRunning) {
       try {
-        this.wakeLock = await (navigator as any).wakeLock.request('screen');
+        const lock=await (navigator as any).wakeLock.request('screen');
+        if(!this.isRunning){await lock.release();return}
+        this.wakeLock=lock;
         console.log('[704 GPS] Wake Lock active');
       } catch (err) {
         console.warn('[704 GPS] Wake Lock failed (expected in background)');
@@ -306,6 +308,7 @@ export class GPSTracker {
   }
 
   private handlePosition(pos: GeolocationPosition) {
+    if(!this.isRunning) return;
     const now = Date.now();
     const speed = pos.coords.speed || 0;
     const lat = pos.coords.latitude;
@@ -501,7 +504,7 @@ export class GPSTracker {
     await this.flushTraceBuffer();
     this.stopFlushTimer();
 
-    await this.syncPendingPoints();
+    // No actualizar el mapa de un turno finalizado con posiciones atrasadas.
   }
 
   private handleGeofenceWarning(data: any) {
@@ -585,13 +588,26 @@ export class GPSTracker {
     try {
       const id = await db.gps_points.add(point);
       if (navigator.onLine) {
-        const success = await this.transmitToServer(point);
-        if (success) {
-          await db.gps_points.update(id!, { status: 'synced' });
-        }
+        await this.sendStoredPoint(id);
       }
-      this.onUpdate(data);
+      if(this.isRunning) this.onUpdate(data);
     } catch (e) {}
+  }
+
+  // Evitar envíos simultáneos desde el alta, la reconexión y el temporizador.
+  private static sending=new Set<number>();
+  private async sendStoredPoint(id:number){
+    if(!this.isRunning || GPSTracker.sending.has(id)) return;
+    GPSTracker.sending.add(id);
+    try {
+      const row=await db.gps_points.get(id);
+      if(this.isRunning && row?.status==='pending' && row.shift_id===this.shiftId &&
+        row.operator_id===this.operatorId && await this.transmitToServer(row)){
+        await db.gps_points.update(id,{status:'synced'});
+      }
+    } finally {
+      GPSTracker.sending.delete(id);
+    }
   }
 
   private async transmitToServer(point: GPSPoint): Promise<boolean> {
@@ -629,15 +645,18 @@ export class GPSTracker {
   }
 
   private async syncPendingPoints() {
-    if (this.isSyncing) return;
-    const pending = await db.gps_points.where('status').equals('pending').limit(50).toArray();
-    if (pending.length === 0) return;
+    if (this.isSyncing || !this.isRunning) return;
     this.isSyncing = true;
     try {
-      await Promise.all(pending.map(async (p) => {
-        const ok = await this.transmitToServer(p);
-        if (ok) await db.gps_points.update(p.id!, { status: 'synced' });
-      }));
+      if(!navigator.onLine) return;
+      const pending=await db.gps_points.where('shift_id').equals(this.shiftId)
+        .and(p=>p.status==='pending' && p.operator_id===this.operatorId).limit(50).toArray();
+      for(const p of pending){
+        if(!navigator.onLine || !this.isRunning) break;
+        if(p.id!=null) await this.sendStoredPoint(p.id);
+      }
+    } catch {
+      // La próxima sincronización vuelve a consultar los puntos pendientes.
     } finally {
       this.isSyncing = false;
     }

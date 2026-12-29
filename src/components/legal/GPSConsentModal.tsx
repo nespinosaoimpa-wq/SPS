@@ -8,15 +8,15 @@ import Link from 'next/link';
 
 import { supabase } from '@/lib/supabase';
 
-export default function GPSConsentModal({ resourceId = 'recurso_demo', onAccept }: { resourceId?: string, onAccept: () => void }) {
+export default function GPSConsentModal({ resourceId, consentKey, onAccept }: { resourceId: string, consentKey:string, onAccept: () => void }) {
   const [isOpen, setIsOpen] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
 
   useEffect(() => {
     // Check if consent was already given in local storage
     try {
-      const consent = localStorage.getItem('704_gps_consent');
-      if (!consent) {
+      const consent = localStorage.getItem(consentKey);
+      if (consent!=='true') {
         setIsOpen(true);
       } else {
         onAccept();
@@ -25,28 +25,27 @@ export default function GPSConsentModal({ resourceId = 'recurso_demo', onAccept 
       console.warn("localStorage is restricted:", e);
       setIsOpen(true);
     }
-  }, [onAccept]);
+  }, [onAccept,consentKey]);
 
   const handleAccept = async () => {
     setIsSaving(true);
     try {
-      localStorage.setItem('704_gps_consent', 'true');
+
       
       // Save to Supabase
-      await supabase.from('user_consents').insert({
+      const {error}=await supabase.from('user_consents').insert({
         resource_id: resourceId,
         consent_type: 'gps_tracking',
         accepted: true,
         user_agent: typeof window !== 'undefined' ? window.navigator.userAgent : 'unknown'
       });
 
+      if(error) throw error;
+      try {localStorage.setItem(consentKey,'true')} catch {}
       setIsOpen(false);
       onAccept();
     } catch (e) {
-      console.error("Error saving consent:", e);
-      // Still proceed as we saved to localStorage at least
-      setIsOpen(false);
-      onAccept();
+      alert('No se pudo registrar tu aceptación. Verificá la conexión y reintentá.');
     } finally {
       setIsSaving(false);
     }
@@ -78,7 +77,7 @@ export default function GPSConsentModal({ resourceId = 'recurso_demo', onAccept 
             <h4 className="font-bold text-gray-900 mb-2 mt-4 flex items-center gap-2">
               <Check size={16} className="text-green-500" /> ¿Cuándo?
             </h4>
-            <p className="text-xs"><strong>EXCLUSIVAMENTE</strong> mientras mantengas un turno activo. Al hacer Check-Out, el rastreo se desactiva inmediatamente.</p>
+            <p className="text-xs">En la pantalla de fichaje, el GPS permite verificar tu ubicación antes de entrar. Durante el turno se envían actualizaciones de posición. Al finalizar, se detiene el seguimiento del turno.</p>
             
             <h4 className="font-bold text-gray-900 mb-2 mt-4 flex items-center gap-2">
               <Check size={16} className="text-green-500" /> Tus Derechos

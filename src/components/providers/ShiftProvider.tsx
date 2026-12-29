@@ -168,26 +168,26 @@ export function ShiftProvider({ children }: { children: ReactNode }) {
   
   // BACKGROUND TRACKING Logic
   useEffect(() => {
-    if (isShiftActive && typeof window !== 'undefined') {
+    let disposed=false;
+    if (isShiftActive && shiftId && typeof window !== 'undefined') {
       const startTracking = async () => {
         if (trackerRef.current) return; // Already running
 
         try {
           const { GPSTracker } = await import('@/lib/gps-tracker');
+          if(disposed || trackerRef.current) return;
           // Resolve the real resource ID in priority order:
           // 1. operator_id (set when checkin passes resource_id as operator_id)
           // 2. resource_id (direct from checkin API response)
           // 3. id (fallback from shift data)
           // Never fall back to 'recurso_demo' if we have any real ID.
-          const resolvedResourceId =
-            shiftData?.operator_id ||
-            shiftData?.resource_id ||
-            shiftData?.id ||
-            'recurso_demo';
+          const resolvedResourceId=shiftData?.operator_id || shiftData?.resource_id;
+          if(!resolvedResourceId) return;
           trackerRef.current = new GPSTracker(
             shiftId || (shiftData as any)?.id,
             resolvedResourceId,
             async (pos) => {
+               if(disposed) return;
                // Calculate distance to objective with Indoor Accuracy Tolerance
                let isOutside = Boolean(pos.isOutside);
                let distToObj = pos.distanceToObjective;
@@ -227,7 +227,7 @@ export function ShiftProvider({ children }: { children: ReactNode }) {
             },
             (err) => console.warn('[704 Tracker] Background Error:', err),
             shiftData?.objectiveLocation || shiftData?.objective_id ? {
-              location: shiftData.objectiveLocation || { lat: 0, lng: 0 },
+              location: shiftData.objectiveLocation,
               radius: shiftData.geofenceRadius || 100,
               id: shiftData.objective_id
             } : undefined
@@ -238,16 +238,16 @@ export function ShiftProvider({ children }: { children: ReactNode }) {
         }
       };
       startTracking();
-    } else if (!isShiftActive && trackerRef.current) {
-       trackerRef.current.stop();
-       trackerRef.current = null;
     }
 
-    return () => {
-      // Note: We don't stop the tracker on every effect cleanup (e.g. when timer changes)
-      // but only if the shift is actually ended or the component unmounts
+    return ()=>{
+      disposed=true;
+      const tracker=trackerRef.current;
+      trackerRef.current=null;
+      if(tracker) void tracker.stop();
     };
-  }, [isShiftActive, shiftId, shiftData?.objectiveLocation]);
+  }, [isShiftActive,shiftId,shiftData?.operator_id,shiftData?.resource_id,shiftData?.objective_id,
+    shiftData?.objectiveLocation?.lat,shiftData?.objectiveLocation?.lng,shiftData?.geofenceRadius]);
 
   // Separate effect for component unmount
   useEffect(() => {

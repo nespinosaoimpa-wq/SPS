@@ -1,5 +1,7 @@
 'use client';
 
+import {usableFix,consentKeyFor,type Fix} from '@/lib/checkin-location';
+import {sameAccount} from '@/lib/book-session';
 import React, { useState, useEffect } from 'react';
 import { 
   MapPin, LogIn, LogOut, Navigation, 
@@ -95,20 +97,43 @@ export default function FichajePage() {
     isShiftActiveRef.current = isShiftActive;
   }, [isShiftActive]);
 
-  const [tracker, setTracker] = useState<any>(null);
-  const checkinTrackerRef = React.useRef<any>(null);
+  const fixRef=React.useRef<Fix|null>(null);
+  const attemptRef=React.useRef<string|null>(null);
+  const waiting=React.useRef<((fix:Fix)=>void)|null>(null);
+  const deadline=React.useRef<ReturnType<typeof setTimeout>|null>(null);
+  const [waitingGPS,setWaitingGPS]=useState(false);
+  const cancelWait=()=>{
+    waiting.current=null;
+    if(deadline.current!==null) clearTimeout(deadline.current);
+    deadline.current=null;
+    setWaitingGPS(false);
+  };
   const [locating, setLocating] = useState(false);
   const [location, setLocation] = useState<{lat: number, lng: number, accuracy?: number, speed?: number} | null>(null);
-  const [hasConsent, setHasConsent] = useState(true);
+  const [profileOwner,setProfileOwner]=useState<{account:string;resource:string}|null>(null);
+  const [accepted,setAccepted]=useState('');
+  const owner=profileOwner && profileOwner.account===user?.id?profileOwner:null;
+  const consentKey=owner?consentKeyFor(owner.account,owner.resource):'';
+  const hasConsent=!!consentKey && accepted===consentKey;
   const [showInventoryCheck, setShowInventoryCheck] = useState(false);
   const [inventoryItems, setInventoryItems] = useState<any[]>([]);
   const [inventoryStatus, setInventoryStatus] = useState<Record<string, string>>({});
   const [showScanner, setShowScanner] = useState(false);
   const [assignedObjective, setAssignedObjective] = useState<any>(null);
+  useEffect(()=>{
+    attemptRef.current=null;
+    fixRef.current=null;
+    setWaitingGPS(false);
+    setLocating(false);
+    return ()=>{
+      attemptRef.current=null;
+      waiting.current=null;
+      if(deadline.current!==null) clearTimeout(deadline.current);
+    };
+  },[user?.id,assignedObjective?.id,isShiftActive]);
   const [avatarUrl, setAvatarUrl] = useState<string | null>(null);
   const [loadingObjective, setLoadingObjective] = useState(true);
   const [gpsProgress, setGpsProgress] = useState<{accuracy: number | null, count: number}>({ accuracy: null, count: 0 });
-  const [canSkipGps, setCanSkipGps] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [geofenceError, setGeofenceError] = useState<{message: string, targetRadius: number} | null>(null);
   
@@ -126,8 +151,6 @@ export default function FichajePage() {
     syncStatus: 'online' as 'online' | 'offline' | 'pending',
     lastPointTimestamp: null as number | null
   });
-  const locatingRef = React.useRef(locating);
-  useEffect(() => { locatingRef.current = locating; }, [locating]);
 
   // ─── PANIC BUTTON LOGIC ───
   const [panicProgress, setPanicProgress] = useState(0);
@@ -174,7 +197,7 @@ export default function FichajePage() {
   const OPERATOR_ID = user?.id || 'recurso_demo';
 
   // REUSABLE CHECKIN LOGIC
-  const performCheckin = async (coords: {lat: number, lng: number, accuracy: number}) => {
+  const performCheckin = async (coords: Fix) => {
     if (isCheckingInRef.current || isSubmitting) return;
     
     if (!assignedObjective?.id) {
@@ -192,20 +215,19 @@ export default function FichajePage() {
     
     try {
       setGeofenceError(null);
-      const res = await fetch('/api/shifts/checkin', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          operator_id: OPERATOR_ID,
-          email: user?.email,
-          objective_id: assignedObjective?.id,
-          latitude: coords.lat,
-          longitude: coords.lng,
-          accuracy: coords.accuracy
-        })
+      const attemptId=attemptRef.current ?? crypto.randomUUID();
+      attemptRef.current=attemptId;
+      const {data:{session}}=await supabase.auth.getSession();
+      if(attemptRef.current!==attemptId) return;
+      if(!session || !sameAccount(session.user,user)) throw Error('Verificá tu sesión antes de fichar.');
+      const res=await fetch('/api/shifts/checkin',{
+        method:'POST',cache:'no-store',
+        headers:{'Content-Type':'application/json',Authorization:'Bearer '+session.access_token},
+        body:JSON.stringify({...coords,attemptId,objective_id:assignedObjective.id})
       });
-      
+      if(attemptRef.current!==attemptId) return;
       if (!res.ok) {
+        fixRef.current=null;
         const errorData = await res.json().catch(() => ({}));
         if (res.status === 403 && errorData.error === 'FUERA DE RANGO') {
           setGeofenceError({
@@ -226,7 +248,10 @@ export default function FichajePage() {
       }
       
       const data = await res.json();
-      if (data.shift?.id) serverShiftId = data.shift.id;
+      if(!data.shift?.id || data.shift.objective_id!==assignedObjective.id) throw Error('No se confirmó el turno.');
+      if(attemptRef.current!==attemptId) return;
+      serverShiftId=data.shift.id;
+      attemptRef.current=null;
       if (data.warning) alert("⚠️ " + data.warning);
       
       const objLoc = data.objectiveLocation || (assignedObjective?.latitude && assignedObjective?.longitude ? { lat: Number(assignedObjective.latitude), lng: Number(assignedObjective.longitude) } : undefined);
@@ -235,7 +260,7 @@ export default function FichajePage() {
       startShift({ 
         time: realStartTime, 
         startTime: realStartTime,
-        location: coords, 
+        location: {lat:coords.latitude,lng:coords.longitude,accuracy:coords.accuracy}, 
         operator_id: data.resource_id || OPERATOR_ID, 
         objective_id: assignedObjective?.id,
         objectiveLocation: objLoc,
@@ -244,32 +269,20 @@ export default function FichajePage() {
         avatar_url: avatarUrl // Include avatar
       }, serverShiftId);
       
-      // Stop the temporary checkin tracker so ShiftProvider's background tracker can take over cleanly
-      if (checkinTrackerRef.current) {
-        checkinTrackerRef.current.stop();
-        checkinTrackerRef.current = null;
-      }
-      setTracker(null);
-      
       setLocating(false);
-      setCanSkipGps(false);
     } catch (e: any) {
       console.error("Checkin error:", e);
       alert(e.message || "No se pudo iniciar servicio. Intentá de nuevo.");
       isCheckingInRef.current = false;
       setLocating(false);
     } finally {
+      isCheckingInRef.current=false;
       setIsSubmitting(false);
     }
   };
   
   useEffect(() => {
-    try {
-      const consent = localStorage.getItem('704_gps_consent');
-      if (!consent) setHasConsent(false);
-    } catch (e) {
-      setHasConsent(false);
-    }
+
     
     let disposed=false;
     let request=0;
@@ -280,6 +293,7 @@ export default function FichajePage() {
         const profile=await resolveOperatorProfileDirect(OPERATOR_ID,user?.email,false);
         if(disposed || version!==request) return;
         knownResource=profile?.resource_id;
+        setProfileOwner(knownResource?{account:OPERATOR_ID,resource:knownResource}:null);
         const site=profile?.assignedObjective || null;
         setAssignedObjective(site);
         setAvatarUrl(profile?.avatar_url||null);
@@ -328,7 +342,16 @@ export default function FichajePage() {
       })
       .subscribe();
 
-    // Start watching position immediately to show the marker correctly on the map
+    return ()=>{
+      disposed=true;
+      window.removeEventListener('online',reconnect);
+      void supabase.removeChannel(assignmentChannel);
+    };
+  }, [user?.id,user?.email]);
+
+  useEffect(()=>{
+    if(!hasConsent || !user?.id) return;
+    let stopped=false;
     let watchId: number | null = null;
     let isHighAccuracy = true;
     
@@ -336,8 +359,12 @@ export default function FichajePage() {
       if (typeof navigator !== 'undefined' && navigator.geolocation) {
         watchId = navigator.geolocation.watchPosition(
           (pos) => {
-            // Strict gate for initial UI to avoid "jumping" to cell towers
-            if (pos.coords.accuracy > 150 && location) return; 
+            if(stopped) return;
+            const fix={latitude:pos.coords.latitude,longitude:pos.coords.longitude,
+              accuracy:pos.coords.accuracy,capturedAt:pos.timestamp};
+            fixRef.current=fix;
+            waiting.current?.(fix);
+            setTelemetry(prev=>({...prev,accuracy:fix.accuracy,lastPointTimestamp:fix.capturedAt}));
             
             setLocation({
               lat: pos.coords.latitude,
@@ -349,6 +376,12 @@ export default function FichajePage() {
           (err) => {
             console.warn('[Fichaje] GPS Initial Watch Error:', err.message, 'Code:', err.code);
             // Fallback to relaxed mode on timeout
+            if(stopped) return;
+            if(err.code===1 && waiting.current){
+              cancelWait();
+              setLocating(false);
+              alert('Habilitá el GPS para registrar tu entrada.');
+            }
             if (err.code === err.TIMEOUT && isHighAccuracy) {
               console.log('[Fichaje] GPS timeout during load. Re-starting in relaxed mode.');
               isHighAccuracy = false;
@@ -370,12 +403,10 @@ export default function FichajePage() {
     startWatching();
 
     return () => {
+      stopped=true;
       if (watchId !== null) navigator.geolocation.clearWatch(watchId);
-      disposed=true;
-      window.removeEventListener('online',reconnect);
-      if (assignmentChannel) supabase.removeChannel(assignmentChannel);
     };
-  }, [user]);
+  }, [user?.id,hasConsent]);
 
   // Passive location sync for UI
   useEffect(() => {
@@ -451,13 +482,10 @@ export default function FichajePage() {
       return;
     }
 
+    if(!isShiftActive && !hasConsent) return;
     setLocating(true);
 
     if (isShiftActive) {
-      if (tracker) {
-        tracker.stop();
-        setTracker(null);
-      }
       try {
         const res = await fetch('/api/shifts/checkout', {
           method: 'POST',
@@ -479,103 +507,33 @@ export default function FichajePage() {
       endShift();
       setLocating(false);
       setGpsProgress({ accuracy: null, count: 0 });
-      setCanSkipGps(false);
       return;
     }
 
-    setGpsProgress({ accuracy: null, count: 0 });
-    setCanSkipGps(false);
-
-    // Fast-path: If we ALREADY have a reasonably accurate location in state, trigger check-in immediately!
-    if (location && location.lat && location.lng && (location.accuracy || 999) < 150) {
-      performCheckin({
-        lat: location.lat,
-        lng: location.lng,
-        accuracy: location.accuracy || 20
-      });
-      return;
-    }
-
-    const skipTimer = setTimeout(() => {
-       if (locatingRef.current) setCanSkipGps(true);
-    }, 3000); 
-
-    const gpsTimeout = setTimeout(() => {
-      if (locatingRef.current && !isShiftActiveRef.current) {
-        setLocating(false);
-        isCheckingInRef.current = false;
-      }
-    }, 30000); 
-
-    try {
-      const { GPSTracker } = await import('@/lib/gps-tracker');
-      const newTracker = new GPSTracker(
-        shiftId || 'pending_validation',
-        OPERATOR_ID,
-        async (pos) => {
-          const coords = { 
-            lat: pos.latitude, 
-            lng: pos.longitude,
-            accuracy: pos.accuracy,
-            speed: pos.speed
-          };
-          setGpsProgress(prev => ({ 
-            accuracy: coords.accuracy, 
-            count: prev.count + 1 
-          }));
-
-          const isAccurateEnough = coords.accuracy < 150;
-          
-          if (!isShiftActiveRef.current && !isCheckingInRef.current && isAccurateEnough) {
-            performCheckin(coords);
-            clearTimeout(gpsTimeout);
-            clearTimeout(skipTimer);
-          } else if (isShiftActiveRef.current) {
-            if (!isShiftActiveRef.current) return;
-            setLocation(coords);
-            setLocating(false); 
-            clearTimeout(gpsTimeout);
-            
-            // Update Telemetry
-            setTelemetry({
-              accuracy: pos.accuracy,
-              distanceToTarget: pos.distanceToObjective,
-              syncStatus: navigator.onLine ? 'online' : 'offline',
-              lastPointTimestamp: Date.now()
-            });
-          }
-        },
-        (err: any) => {
-          const errCode = err?.code;
-          const errMsg = err?.message || '';
-          console.warn("[Fichaje] Tracker checkin GPS error:", errMsg, "Code:", errCode);
-          
-          if (errCode === 1) {
-            setLocating(false);
-            isCheckingInRef.current = false;
-            alert("🔒 ACCESO A GPS DENEGADO\n\nPor favor, habilita los permisos de ubicación en la configuración de tu teléfono (Ajustes -> Privacidad -> Localización -> Safari) para que SPS pueda verificar tu puesto.");
-          } else {
-            console.warn("[Fichaje] Non-blocking GPS error (Timeout/Unavailable). Operator can use bypass button.");
-          }
-        },
-        assignedObjective ? {
-          location: { lat: assignedObjective.latitude, lng: assignedObjective.longitude },
-          radius: assignedObjective.geofence_radius_meters || 100,
-          id: assignedObjective.id
-        } : undefined
-      );
-
-      newTracker.start();
-      checkinTrackerRef.current = newTracker;
-      setTracker(newTracker);
-    } catch (e: any) {
-      console.error("[Fichaje] Failed to initialize GPS Tracker:", e);
-      alert("⚠️ Error de conexión al iniciar GPS. Por favor, recargá la página (refrescar el navegador) e intentá de nuevo.");
+    // Usar únicamente el observador del mapa hasta confirmar la entrada.
+    cancelWait();
+    setGpsProgress({accuracy:null,count:0});
+    if(!navigator.geolocation){
       setLocating(false);
-      isCheckingInRef.current = false;
-      clearTimeout(gpsTimeout);
-      clearTimeout(skipTimer);
+      alert('Este dispositivo no permite consultar la ubicación.');
+      return;
     }
+    const radius=Number(assignedObjective.geofence_radius_meters ?? assignedObjective.geofence_radius);
+    const tryFix=(fix:Fix)=>{
+      if(isShiftActiveRef.current || isCheckingInRef.current) return;
+      setGpsProgress(p=>({accuracy:fix.accuracy,count:p.count+1}));
+      if(!usableFix(fix,radius)) return;
+      cancelWait();
+      void performCheckin(fix);
+    };
+    setWaitingGPS(true);
+    waiting.current=tryFix;
+    deadline.current=setTimeout(()=>{
+      cancelWait();
+      setLocating(false);
+      alert('No se obtuvo una ubicación precisa. Revisá el GPS, acercate a un lugar despejado y reintentá.');
+    },30000);
+    if(fixRef.current) tryFix(fixRef.current);
   };
 
   const fetchObjectiveItems = async (targetObjId?: string) => {
@@ -747,7 +705,7 @@ export default function FichajePage() {
 
   return (
     <div className="relative h-screen flex flex-col transition-colors duration-500 bg-zinc-50 font-sans">
-      {!hasConsent && <GPSConsentModal onAccept={() => setHasConsent(true)} />}
+      {!isShiftActive && !hasConsent && owner && <GPSConsentModal key={consentKey} resourceId={owner.resource} consentKey={consentKey} onAccept={()=>setAccepted(consentKey)} />}
 
       {/* HEADER: Back button only */}
       <div className="absolute top-0 left-0 right-0 z-[56] p-6 pointer-events-none">
@@ -1053,7 +1011,7 @@ export default function FichajePage() {
                 
                 <h2 className="text-2xl text-premium text-white mb-3">Certificando GPS</h2>
                 <p className="text-white/50 text-[12px] font-bold uppercase tracking-wider leading-relaxed mb-10 px-4">
-                  Validando coordenadas tácticas de alta precisión.
+                  Verificando la ubicación del teléfono…
                 </p>
 
                 {gpsProgress.accuracy && (
@@ -1063,13 +1021,9 @@ export default function FichajePage() {
                   </div>
                 )}
 
-                {canSkipGps && (
-                  <Button 
-                    variant="outline" 
-                    className="w-full h-16 border-white/10 bg-white/5 text-white text-premium text-[11px] tracking-widest rounded-2xl hover:bg-white/10"
-                    onClick={() => performCheckin(assignedObjective ? {lat: assignedObjective.latitude, lng: assignedObjective.longitude, accuracy: 10} : (location as any || {lat:0,lng:0,accuracy:100}))}
-                  >
-                    Omitir y Conectar
+                {waitingGPS && (
+                  <Button variant="outline" onClick={()=>{cancelWait();setLocating(false)}}>
+                    Cancelar búsqueda de GPS
                   </Button>
                 )}
             </div>
