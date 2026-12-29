@@ -24,6 +24,41 @@ import { TacticalSheet } from '@/components/ui/TacticalSheet';
 import { resolveOperatorProfileDirect } from '@/lib/profile-resolver';
 import { DocumentScanner } from '@/components/operador/DocumentScanner';
 
+function Recovery({account,resource,active}:{account:string;resource:string;active?:string|null}){
+  const [remaining,setRemaining]=useState(0);
+  const [busy,setBusy]=useState(false);
+  const [message,setMessage]=useState('');
+  const running=React.useRef(false);
+  useEffect(()=>{
+    let disposed=false;
+    import('@/lib/recover-gps').then(m=>m.candidates({account,resource},active).count())
+      .then(n=>{if(!disposed)setRemaining(n)})
+      .catch(()=>{if(!disposed)setMessage('No se pudo consultar el GPS guardado en el teléfono.')});
+    return ()=>{disposed=true};
+  },[account,resource,active]);
+  async function send(){
+    if(running.current) return;
+    running.current=true;
+    setBusy(true);
+    try {
+      const m=await import('@/lib/recover-gps');
+      const n=await m.recover({account,resource},active);
+      setRemaining(await m.candidates({account,resource},active).count());
+      setMessage(n?n+' puntos recibidos para revisión.':'Sin confirmación. Consultá con supervisión.');
+    } catch {
+      setMessage('Sin confirmación. Conservá los datos de la aplicación y avisá a supervisión.');
+    } finally {running.current=false;setBusy(false);}
+  }
+  if(!remaining&&!message)return null;
+  return <aside className="absolute top-16 right-3 z-40 max-w-[15rem] rounded-xl bg-slate-900 p-3 text-xs text-white">
+    {remaining>0 && <><p>{remaining} puntos GPS anteriores por verificar en este teléfono.</p>
+      <button disabled={busy} className="mt-2 underline" onClick={send}>
+        {busy?'Enviando…':'Enviar hasta 40 para revisión'}</button></>}
+    {message && <p role="status">{message}</p>}
+    {!remaining && <button onClick={()=>setMessage('')}>Cerrar</button>}
+  </aside>;
+}
+
 function getItemDisplayName(item: any): string {
   if (!item) return 'Elemento de Servicio';
 
@@ -684,6 +719,8 @@ export default function FichajePage() {
     <div className="relative h-screen flex flex-col transition-colors duration-500 bg-zinc-50 font-sans">
       {!isShiftActive && !hasConsent && owner && <GPSConsentModal key={consentKey} resourceId={owner.resource} consentKey={consentKey} onAccept={()=>setAccepted(consentKey)} />}
 
+      {owner && !isShiftActive && process.env.NEXT_PUBLIC_GPS_RECOVERY==='true' &&
+        <Recovery key={consentKey} account={owner.account} resource={owner.resource} active={shiftId}/>}
       {/* HEADER: Back button only */}
       <div className="absolute top-0 left-0 right-0 z-[56] p-6 pointer-events-none">
         <div className="max-w-md mx-auto flex justify-between items-center">

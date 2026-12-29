@@ -2,6 +2,9 @@ import Dexie, { Table } from 'dexie';
 
 export interface GPSPoint {
   pointId?: string;
+  recoveryId?: string;
+  recoveryAttempt?: number;
+  recoveryReceipt?: string;
   id?: number;
   shift_id: string;
   operator_id: string;
