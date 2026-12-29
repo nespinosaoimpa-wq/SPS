@@ -167,3 +167,26 @@ test('un turno programado no se convierte en fichaje ni reasigna el puesto',asyn
   assert.equal(body.scheduledShift.id,plan.id);
   assert.equal(body.objectives.id,site.id);
 });
+
+test('el rol combinado conserva el ingreso personal exclusivamente operativo',async()=>{
+  const s=profileService({patch:{role:' Vigilador / Encargado '}});
+  const response=await s.login('operador');
+  assert.equal(response.status,200);
+  const body=await response.json();
+  assert.equal(body.user.role,'operador');
+  assert.equal(body.user.id,id(9));
+  assert.equal(body.session.access_token,'personal');
+  assert.equal((await s.login('gerente')).status,401);
+  assert.equal(s.closed(),1);
+  assert.equal((await s.login('operador','otra-clave')).status,401);
+  assert.equal((await profileService({patch:{role:'Vigilador / Otro'}}).login()).status,403);
+});
+test('un legajo sin vínculo no pide cambiar una contraseña válida ni devuelve sesión',async()=>{
+  const service=profileService({patch:{assigned_to:null}});
+  const response=await service.login();
+  assert.equal(response.status,403);
+  const body=await response.json();
+  assert.equal(body.session,undefined);
+  assert.match(body.error,/legajo/);
+  assert.equal(service.closed(),1);
+});

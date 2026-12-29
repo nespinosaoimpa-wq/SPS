@@ -17,8 +17,12 @@ export async function POST(request:Request){
       const actor=await linkedAccount(db,data.user);
       const job=actor?.role?.trim().toLowerCase();
       const role=job==='gerente'?'gerente':
-        ['guardia','vigilador','operador','vigilante'].includes(job)?'operador':null;
-      if(!role || (form.role && form.role!==role)) return denied();
+        ['guardia','vigilador','operador','vigilante','vigilador / encargado'].includes(job)?'operador':null;
+      // Solo después de autenticar la cuenta se explica el problema de vinculación.
+      if(!role) return reply({
+        error:'La cuenta se verificó. Pedí a gerencia que revise el vínculo y el rol de tu legajo. Conservá tu contraseña.'
+      },403);
+      if(form.role && form.role!==role) return denied();
       const {access_token,refresh_token}=data.session;
       const response=reply({user:{id:data.user.id,email:data.user.email,name:actor.name,role},
         session:{access_token,refresh_token}},200);
