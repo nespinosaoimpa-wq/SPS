@@ -1,11 +1,33 @@
+import {validCoords,validSite} from '@/lib/geofence-center';
 import { createServiceClient } from '@/lib/supabase-server';
 import { NextResponse } from 'next/server';
 
 export async function POST(request: Request) {
   try {
-    const { shift_id, operator_id, objective_id, type, latitude, longitude, distance } = await request.json();
+    const { shift_id, operator_id, objective_id, type, latitude, longitude, distance: reported } = await request.json();
 
     const supabase = createServiceClient();
+
+    const reject=()=>NextResponse.json({success:false,error:'No se confirmó el cruce.'},{status:409});
+    if(!shift_id||!operator_id||!objective_id||!['entry','exit'].includes(type)||
+       !validCoords(latitude,longitude)||!Number.isFinite(reported)||reported<0)return reject();
+    const [shift,site]=await Promise.all([
+      supabase.from('guard_shifts').select('id').eq('id',shift_id).eq('operator_id',operator_id)
+        .eq('objective_id',objective_id).in('status',['activo','active']).is('checkout_time',null).maybeSingle(),
+      supabase.from('objectives').select('latitude,longitude,geofence_radius_meters').eq('id',objective_id).maybeSingle()
+    ]);
+    if(shift.error||site.error)return NextResponse.json({success:false},{status:503});
+    if(!shift.data||!site.data)return reject();
+    const center={lat:site.data.latitude,lng:site.data.longitude};
+    const radius=site.data.geofence_radius_meters;
+    if(!validSite(center,radius))return reject();
+    const rad=Math.PI/180;
+    const h=Math.sin((latitude-center.lat)*rad/2)**2+Math.cos(latitude*rad)*Math.cos(center.lat*rad)*
+      Math.sin((longitude-center.lng)*rad/2)**2;
+    const distance=12742000*Math.asin(Math.sqrt(Math.min(1,h)));
+    // Conservar el criterio de regreso de los teléfonos en uso. La precisión
+    // del dispositivo ya interviene en su decisión de reingreso.
+    if(Math.abs(reported-distance)>2||(type==='exit'&&distance<=radius))return reject();
 
     // 1. Log the alert in geofence_alerts and update shift status
     await supabase.rpc('log_geofence_alert', {
@@ -45,12 +67,10 @@ export async function POST(request: Request) {
         let mapUrl: string | null = null;
         
         if (mapboxToken && latitude && longitude) {
-           // Create a static map showing the objective (blue) and the exit point (red)
-           // We'll fetch the objective coords if not provided
-           const { data: obj } = await supabase.from('objectives').select('latitude, longitude').eq('id', objective_id).maybeSingle();
-           
+           // Create a static map showing the objective and return point
+           const obj=site.data;
            if (obj) {
-             const markers = `pin-s-home+2563eb(${obj.longitude},${obj.latitude}),pin-s-alert+ef4444(${longitude},${latitude})`;
+             const markers = `pin-s-home+2563eb(${obj.longitude},${obj.latitude}),pin-s+22c55e(${longitude},${latitude})`;
              mapUrl = `https://api.mapbox.com/styles/v1/mapbox/dark-v11/static/${markers}/auto/600x400?access_token=${mapboxToken}`;
            }
         }
