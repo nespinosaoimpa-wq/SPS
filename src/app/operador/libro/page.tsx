@@ -10,7 +10,7 @@ import {
 import { Card } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
 import Link from 'next/link';
-import { deliver, type Entry } from '@/lib/book-delivery';
+import type { Draft } from '@/lib/book-delivery';
 import { sameAccount } from '@/lib/book-session';
 import { useShift } from '@/components/providers/ShiftProvider';
 import { useAuth } from '@/components/providers/AuthProvider';
@@ -55,7 +55,6 @@ function BookView() {
   const { user } = useAuth();
 
   const [resolvedObjective, setResolvedObjective] = useState<any>(null);
-  const [resolvedResource,  setResolvedResource]  = useState<any>(null);
 
   // Fallback resolution for guards when shift is not yet started or shiftData is hydrating
   useEffect(() => {
@@ -69,9 +68,6 @@ function BookView() {
         if (isMounted && profile) {
           if (profile.assignedObjective) {
             setResolvedObjective(profile.assignedObjective);
-          }
-          if (profile.resource_id) {
-            setResolvedResource(profile.resource_id);
           }
         }
       } catch (err) {
@@ -87,13 +83,6 @@ function BookView() {
     (shiftData as any)?.objective_id ||
     (shiftData as any)?.current_objective_id ||
     resolvedObjective?.id ||
-    null;
-
-  const resourceId =
-    (shiftData as any)?.operator_id ||
-    (shiftData as any)?.resource_id ||
-    resolvedResource ||
-    user?.id ||
     null;
 
   const objectiveName =
@@ -112,7 +101,8 @@ function BookView() {
   const [submitError,  setSubmitError]  = useState<string | null>(null);
 
   const inFlight=React.useRef(false);
-  const [pending,setPending]=useState<Entry|null>(null);
+  const [pending,setPending]=useState<Draft|null>(null);
+  const [receipt,setReceipt]=useState<{id:string;created_at:string}|null>(null);
   const mounted=React.useRef(false);
   useEffect(()=>{
     mounted.current=true;
@@ -131,37 +121,42 @@ function BookView() {
     inFlight.current=true;
     let attempt=pending;
 
+    setReceipt(null);
     setSubmitting(true);
     setSubmitError(null);
 
     try {
       const {data:{session}} = await supabase.auth.getSession();
       if (!mounted.current) return;
-      const opId = resourceId || user?.id;
-      if (!sameAccount(session?.user,user) || !opId) {
+      if (!session?.access_token || !sameAccount(session.user,user)) {
         setSubmitError('Revisá la cuenta y el turno antes de guardar.');
         return;
       }
-      if (pending && (pending.operator_id!==opId ||
-          pending.objective_id!==objectiveId)) {
+      if (pending && pending.objective_id!==objectiveId) {
         setSubmitError('Cambió la asignación. Verificá el envío anterior con supervisión.');
         return;
       }
       const entry=pending ?? {
-        id:crypto.randomUUID(), created_at:new Date().toISOString(),
-        objective_id:objectiveId, resource_id:opId, operator_id:opId,
-        entry_type:newType, content:newContent.trim(),
-        urgency:newType==='emergencia'?'critica':newType==='incidente'?'alta':'normal'
+        id:crypto.randomUUID(), objective_id:objectiveId,
+        entry_type:newType, content:newContent.trim()
       };
       attempt=entry;
       setPending(entry);
-      await deliver(entry,
-        async row=>supabase.from('guard_book_entries').insert(row),
-        async row=>supabase.from('guard_book_entries')
-          .select('id,created_at,objective_id,resource_id,operator_id,entry_type,content,urgency')
-          .eq('id',row.id).eq('objective_id',row.objective_id)
-          .eq('operator_id',row.operator_id).maybeSingle()
-      );
+      const res=await fetch('/api/guard-book/submit',{
+        method:'POST',cache:'no-store',
+        headers:{Authorization:'Bearer '+session.access_token,'Content-Type':'application/json'},
+        body:JSON.stringify(entry)
+      });
+      if(!mounted.current) return;
+      if(res.status===403 || res.status===401){
+        if(!pending) setPending(null);
+        setSubmitError('No se confirmó el envío. Revisá tu cuenta personal y la asignación con supervisión.');
+        return;
+      }
+      const saved=await res.json();
+      if(!res.ok || saved.id!==entry.id || !Number.isFinite(Date.parse(saved.created_at)))
+        throw Error('Sin comprobante');
+      setReceipt(saved);
       setPending(null);
       setNewContent('');
       // El canal confirma el alta sin volver a descargar el historial.
@@ -273,6 +268,11 @@ function BookView() {
               )}
             />
 
+            {receipt && <p role="status" className="break-words text-sm font-bold text-emerald-600">
+              Novedad registrada el {new Date(receipt.created_at).toLocaleString('es-AR',{
+                timeZone:'America/Argentina/Buenos_Aires',hour12:false
+              })} (Argentina) · ID {receipt.id}
+            </p>}
             {submitError && (
               <div role="alert" className="text-xs text-red-500 font-bold">
                 {submitError}

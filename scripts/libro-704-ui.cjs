@@ -2,6 +2,7 @@
 const esbuild=require('esbuild'),fs=require('node:fs'),path=require('node:path');
 
 const {fixture,data}=require('../tests/fixtures/libro-704.cjs');
+globalThis.makeWriter=require('../tests/fixtures/autor-704.cjs').writer;
 const records=data.map((row,i)=>({...row,content:'PRUEBA-'+(i+1)+'-FIN'}));
 globalThis.makeReader=role=>fixture(role,'active',records);
 globalThis.testRows=records;
@@ -19,7 +20,6 @@ export const useAuth=()=>({user:globalThis.mode==='second'?globalThis.second:use
 export const resolveOperatorProfileDirect=async()=>null;
 export default 'a';
 export const supabase={auth:{getSession:async()=>({data:{session:session()}})},
-  from:name=>globalThis.fakeBook(name),
   channel:()=>({on(_,f,cb){if(f.table==='guard_book_entries')globalThis.send=cb;return this},subscribe(cb){globalThis.status704=cb;cb('SUBSCRIBED')}}),
   removeChannel:()=>{}};
 `);
@@ -32,6 +32,7 @@ const wait=()=>new Promise(resolve=>setTimeout(resolve,180));
 const id=globalThis.testRows[0].id;
 let reads=[];
 globalThis.fetch=async(url,options)=>{
+  if(url==='/api/guard-book/submit')return globalThis.submit(options);
   if(url!=='/api/guard-book/feed')throw Error('Servicio no simulado');
   const f=JSON.parse(options.body); reads.push(f);
   const {code,...body}=await globalThis.readMock(f,options.headers.Authorization.split(' ')[1]);
@@ -83,35 +84,29 @@ async function run(){
     check(document.body.innerText.includes('RECUPERADA'),'recuperación manual');
     if(Component===Operator)check(draft.value==='BORRADOR DEL TURNO','borrador tras falla');
     if(Component===Operator){
-      const saved=new Map(),attempts=[];
+      const {saved,attempts,submit}=globalThis.makeWriter();
       let loseReply=true;
-      globalThis.fakeBook=name=>{
-        check(name==='guard_book_entries','tabla de escritura');
-        const filters={};
-        return {
-          async insert(row){
-            attempts.push(row);
-            const key=row.id || crypto.randomUUID();
-            if(saved.has(key))return {error:{code:'23505'}};
-            saved.set(key,{...row,id:key});
-            if(loseReply){loseReply=false;throw Error('respuesta perdida')}
-            return {error:null};
-          },
-          select(){return this},
-          eq(k,v){filters[k]=v;return this},
-          async maybeSingle(){
-            check(!!filters.id && !!filters.objective_id,'consulta acotada');
-            return {data:saved.get(filters.id),error:null};
-          }
-        };
+      globalThis.submit=async options=>{
+        const res=await submit(options);
+        if(loseReply){loseReply=false;throw Error('respuesta perdida')}
+        return res;
       };
       const props=el=>el[Object.keys(el).find(k=>k.startsWith('__reactProps'))];
       const send=()=>props(document.body.find(b=>b.tagName==='FORM')).onSubmit({preventDefault(){}});
-      await send();await wait();
+      const DeviceDate=globalThis.Date;
+      try{
+        globalThis.Date=class extends DeviceDate{
+          constructor(...args){super(...(args.length?args:['2038-01-01T00:00:00Z']))}
+          static now(){return DeviceDate.parse('2038-01-01T00:00:00Z')}
+        };
+        await send();
+      }finally{globalThis.Date=DeviceDate}
+      await wait();
       check(saved.size===1 && draft.value==='BORRADOR DEL TURNO','respuesta perdida');
       await send();await wait();
       check(saved.size===1 && !draft.value,'un registro después de reintentar');
-      check(attempts[0].id && attempts.every(r=>r.id===attempts[0].id && r.created_at===attempts[0].created_at),'misma identidad y fecha');
+      check(attempts[0].id && attempts.every(r=>r.id===attempts[0].id && !('created_at' in r)),'misma identidad y hora de base');
+      check(document.body.innerText.includes('03:10:00') && document.body.innerText.includes(attempts[0].id),'comprobante argentino');
       props(draft).onChange({target:{value:'BORRADOR DEL TURNO'}});await wait();
       await Promise.all([send(),send()]);await wait();
       check(saved.size===2 && attempts.at(-1).id!==attempts[0].id,'doble clic y nueva novedad idéntica');
