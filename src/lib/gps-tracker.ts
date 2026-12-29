@@ -573,6 +573,7 @@ export class GPSTracker {
 
   private async handleLocationUpdate(data: any) {
     const point: GPSPoint = {
+      pointId: crypto.randomUUID(),
       shift_id: this.shiftId,
       operator_id: this.operatorId,
       objective_id: this.objectiveId,
@@ -602,8 +603,14 @@ export class GPSTracker {
     try {
       const row=await db.gps_points.get(id);
       if(this.isRunning && row?.status==='pending' && row.shift_id===this.shiftId &&
-        row.operator_id===this.operatorId && await this.transmitToServer(row)){
-        await db.gps_points.update(id,{status:'synced'});
+        row.operator_id===this.operatorId && (!row.retryAt || row.retryAt<=Date.now())){
+        if(await this.transmitToServer(row)){
+          await db.gps_points.update(id,{status:'synced'});
+        }else{
+          const error_count=(row.error_count||0)+1;
+          const delay=error_count===1?0:Math.min(300000,15000*2**Math.min(5,error_count-2));
+          await db.gps_points.update(id,{error_count,retryAt:Date.now()+delay});
+        }
       }
     } finally {
       GPSTracker.sending.delete(id);
@@ -612,10 +619,19 @@ export class GPSTracker {
 
   private async transmitToServer(point: GPSPoint): Promise<boolean> {
     try {
+      const {supabase}=await import('./supabase');
+      const {data:{session}}=await supabase.auth.getSession();
+      if(!session || !this.isRunning || point.shift_id!==this.shiftId || point.operator_id!==this.operatorId) return false;
+      if(!point.pointId){
+        if(!point.id) return false;
+        point.pointId=crypto.randomUUID();
+        if(!await db.gps_points.update(point.id,{pointId:point.pointId})) return false;
+      }
       const response = await fetch('/api/tracking/update', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Authorization:'Bearer '+session.access_token },
         body: JSON.stringify({
+          pointId:point.pointId,
           shiftData: { id: point.shift_id, operator_id: point.operator_id },
           objective_id: point.objective_id,
           latitude: point.latitude,
@@ -627,7 +643,9 @@ export class GPSTracker {
           networkQuality: getNetworkQualityInfo()
         })
       });
-      return response.ok;
+      if(!response.ok) return false;
+      const ack=await response.json();
+      return ack?.success===true && ack.pointId===point.pointId;
     } catch (e) {
       return false;
     }
@@ -650,7 +668,7 @@ export class GPSTracker {
     try {
       if(!navigator.onLine) return;
       const pending=await db.gps_points.where('shift_id').equals(this.shiftId)
-        .and(p=>p.status==='pending' && p.operator_id===this.operatorId).limit(50).toArray();
+        .and(p=>p.status==='pending' && p.operator_id===this.operatorId && (!p.retryAt||p.retryAt<=Date.now())).limit(50).toArray();
       for(const p of pending){
         if(!navigator.onLine || !this.isRunning) break;
         if(p.id!=null) await this.sendStoredPoint(p.id);

@@ -12,9 +12,9 @@ export function accountClient(token?:string){
 }
 
 export async function linkedAccount(db:ReturnType<typeof accountClient>,
-  user:{id:string;email?:string;email_confirmed_at?:string},photo=false){
+  user:{id:string;email?:string;email_confirmed_at?:string},photo=false,network=false){
   if(!user?.id || !user.email_confirmed_at || !user.email) return null;
-  const fields='id,name,email,assigned_to,status,role,current_objective_id,current_shift_id';
+  const fields='id,name,email,assigned_to,status,role,current_objective_id,current_shift_id'+(network?',performance_data':'');
   const {data,error}=await db.from('resources').select(photo?fields+',avatar_url':fields)
     .eq('assigned_to',user.id).limit(2);
   if(error) throw Error('No se pudo verificar el vínculo');

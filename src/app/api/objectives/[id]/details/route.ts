@@ -1,3 +1,4 @@
+import {shiftTime} from '@/lib/shift-time';
 import { createServiceClient } from '@/lib/supabase-server';
 import { isConfigured } from '@/lib/supabase';
 import { NextResponse } from 'next/server';
@@ -66,27 +67,8 @@ export async function GET(
     const shifts = (shiftsRes.data || []).map((s: any) => {
       const checkinMs = new Date(s.checkin_time).getTime()
       const checkoutMs = s.checkout_time ? new Date(s.checkout_time).getTime() : Date.now()
-      const grossMs = Math.max(0, checkoutMs - checkinMs)
-      const grossMins = Math.round(grossMs / 60000)
-
-      // Calculate total abandoned minutes strictly within shift bounds
-      const shiftIncidents = incidentsByShift[s.id] || []
-      let totalAbandonedMs = 0
-
-      shiftIncidents.forEach((inc: any) => {
-        const rawExitMs = new Date(inc.exit_at).getTime()
-        const rawReturnMs = inc.return_at ? new Date(inc.return_at).getTime() : checkoutMs
-        const effectiveExitMs = Math.max(rawExitMs, checkinMs)
-        const effectiveReturnMs = Math.min(rawReturnMs, checkoutMs)
-
-        if (effectiveReturnMs > effectiveExitMs) {
-          totalAbandonedMs += (effectiveReturnMs - effectiveExitMs)
-        }
-      })
-
-      const abandonedMins = Math.round(totalAbandonedMs / 60000)
-      const netMins = Math.max(0, grossMins - abandonedMins)
-      const netHours = parseFloat((netMins / 60).toFixed(2))
+      const {grossMins,abandonedMins,netMins,netHours} =
+        shiftTime(checkinMs,checkoutMs,incidentsByShift[s.id] || [])
 
       const formatMin = (m: number) => m < 60 ? `${m} min` : `${Math.floor(m / 60)}h ${(m % 60).toString().padStart(2, '0')}m`
 

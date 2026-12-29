@@ -1,5 +1,6 @@
 'use client';
 
+import {onDuty,showCoverage} from '@/lib/shift-time';
 import React, { useState, useEffect, useMemo } from 'react';
 import { useParams } from 'next/navigation';
 import { 
@@ -222,7 +223,7 @@ export default function ObjectiveDetail() {
         setGuardBook(Array.isArray(data.guardBook) ? data.guardBook : []);
         
         // Filter programmed shifts from the fetched shifts
-        const prog = (Array.isArray(data.shifts) ? data.shifts : []).filter((s: any) => s.status === 'programado' || s.status === 'activo');
+        const prog = (Array.isArray(data.shifts) ? data.shifts : []).filter(showCoverage);
         setProgrammedShifts(prog);
 
         // Fetch assigned guards via existing API
@@ -412,9 +413,9 @@ export default function ObjectiveDetail() {
         .from('guard_shifts')
         .select('*, resources:operator_id(name, role)')
         .eq('objective_id', id)
-        .in('status', ['programado', 'activo'])
+        .in('status', ['programado', 'activo', 'active'])
         .order('checkin_time', { ascending: true });
-      setProgrammedShifts(progShifts || []);
+      setProgrammedShifts((progShifts || []).filter(showCoverage));
 
       setIsAssignModalOpen(false);
       setAssignStartTime('');
@@ -1026,7 +1027,7 @@ export default function ObjectiveDetail() {
                                      const detailsRes = await fetch(`/api/objectives/${id}/details`);
                                      if (detailsRes.ok) {
                                        const detailsData = await detailsRes.json();
-                                       const prog = (detailsData.shifts || []).filter((s: any) => s.status === 'programado' || s.status === 'activo');
+                                       const prog = (detailsData.shifts || []).filter(showCoverage);
                                        setProgrammedShifts(prog);
                                      }
                                    } catch (err: any) {
@@ -1060,7 +1061,7 @@ export default function ObjectiveDetail() {
 
                 <div className="space-y-3">
                   {programmedShifts.length > 0 ? programmedShifts.map((prog: any) => {
-                    const isActive = prog.status === 'activo';
+                    const isActive = onDuty(prog);
                     return (
                     <div key={prog.id} className={cn("flex items-center justify-between p-4 rounded-2xl border transition-colors group shadow-sm", isActive ? "bg-emerald-50 border-emerald-200" : "bg-white border-zinc-200 hover:border-[#D4AF37]/50")}>
                       <div className="flex items-center gap-4">
@@ -1068,7 +1069,7 @@ export default function ObjectiveDetail() {
                            <User size={18} className={isActive ? "text-emerald-600" : "text-zinc-400 group-hover:text-[#D4AF37]"} />
                         </div>
                         <div>
-                          <p className="text-sm font-black text-zinc-900 uppercase tracking-tight">{(prog.resources as any)?.name || 'Operador'}</p>
+                          <p className="text-sm font-black text-zinc-900 uppercase tracking-tight">{(prog.resources as any)?.name || prog.operator_name || 'Operador'}</p>
                           <div className="flex items-center gap-2 mt-0.5">
                             <p className="text-[10px] font-bold text-zinc-400 uppercase tracking-widest">{(prog.resources as any)?.role || 'Vigilador'}</p>
                             {isActive && (
@@ -1081,10 +1082,10 @@ export default function ObjectiveDetail() {
                          <div className="text-right">
                            <p className="text-[10px] font-black text-amber-600 uppercase tracking-widest">Horario de Cobertura</p>
                            <p className="text-sm font-mono font-black text-gray-900">
-                              {new Date(prog.checkin_time).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'})} - {prog.checkout_time ? new Date(prog.checkout_time).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'}) : 'PRESENTE'}
+                              {new Date(prog.checkin_time).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'})} - {prog.checkout_time ? new Date(prog.checkout_time).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'}) : isActive ? 'PRESENTE' : 'SIN HORA DE FIN'}
                            </p>
                          </div>
-                         <Button variant="ghost" size="icon" className="text-zinc-300 hover:text-red-500 hover:bg-red-50 rounded-xl" onClick={async () => {
+                         {!isActive && <Button variant="ghost" size="icon" className="text-zinc-300 hover:text-red-500 hover:bg-red-50 rounded-xl" onClick={async () => {
                             if(confirm("¿Cancelar este turno de cobertura programado?")) {
                                try {
                                  await api.shifts.delete(prog.id);
@@ -1096,7 +1097,7 @@ export default function ObjectiveDetail() {
                             }
                          }}>
                             <X size={16} />
-                         </Button>
+                         </Button>}
                       </div>
                     </div>
                   )}) : (
@@ -1819,7 +1820,7 @@ export default function ObjectiveDetail() {
           const detailsRes = await fetch(`/api/objectives/${id}/details`);
           if (detailsRes.ok) {
             const detailsData = await detailsRes.json();
-            const prog = (detailsData.shifts || []).filter((s: any) => s.status === 'programado' || s.status === 'activo');
+            const prog = (detailsData.shifts || []).filter(showCoverage);
             setProgrammedShifts(prog);
           }
         }}

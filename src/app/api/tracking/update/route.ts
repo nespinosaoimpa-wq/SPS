@@ -1,130 +1,62 @@
-import { createServiceClient } from '@/lib/supabase-server';
-import { NextResponse } from 'next/server';
+export const maxDuration=10;
+import {accountClient,linkedAccount,personalRole} from '@/lib/operator-account';
+import {uuid} from '@/lib/book-feed';
 
-export const maxDuration = 10;
+const reply=(body:unknown,status=200)=>Response.json(body,{status,headers:{'Cache-Control':'private, no-store'}});
+const fail=(message:string,status=503)=>reply({success:false,message},status);
 
-export async function POST(request: Request) {
+export async function POST(request:Request){
+  const token=request.headers.get('authorization')?.match(/^Bearer (\S+)$/i)?.[1];
+  if(!token) return fail('Ingresá con tu cuenta personal.',401);
+  const input=await request.json().catch(()=>null);
   try {
-    const body = await request.json();
-    const supabase = createServiceClient();
-
-    const { shiftData, latitude, longitude, accuracy, speed, heading, objective_id, networkQuality } = body;
-    
-    if (!shiftData?.operator_id || !latitude || !longitude) {
-      return NextResponse.json({ error: 'Missing required parameters' }, { status: 400 });
+    const db=accountClient(token);
+    const {data:{user},error}=await db.auth.getUser(token);
+    if(error || !user) return fail('No se pudo verificar la sesión.',401);
+    const actor=await linkedAccount(db,user,false,true);
+    if(!actor || personalRole(actor)!=='operador') return fail('Verificá tu legajo.',403);
+    const ids=[actor.id,user.id];
+    const {shiftData,pointId,latitude,longitude,accuracy,timestamp,speed,heading}=input||{};
+    if(!uuid(pointId)||!uuid(shiftData?.id)||!ids.includes(shiftData.operator_id)||
+      !Number.isFinite(latitude)||Math.abs(latitude)>90||!Number.isFinite(longitude)||
+      Math.abs(longitude)>180||(!latitude&&!longitude)||!Number.isFinite(accuracy)||accuracy<=0||
+      !Number.isFinite(timestamp)||timestamp>Date.now()+5000) return fail('Lectura inválida.',400);
+    const {data:s,error:lookup}=await db.from('guard_shifts')
+      .select('operator_id,resource_id,objective_id,checkin_time').eq('id',shiftData.id)
+      .in('operator_id',ids).in('status',['activo','active']).is('checkout_time',null).maybeSingle();
+    if(lookup) return fail('No se pudo verificar el turno.');
+    if(!s || !ids.includes(s.operator_id) || (s.resource_id!=null&&!ids.includes(s.resource_id)) ||
+      !s.objective_id || s.objective_id!==actor.current_objective_id ||
+      (input.objective_id && s.objective_id!==input.objective_id) ||
+      (actor.current_shift_id && actor.current_shift_id!==shiftData.id) ||
+      !(timestamp>=Date.parse(s.checkin_time))) return fail('Revisá el turno y la hora.',409);
+    const recorded_at=new Date(timestamp).toISOString();
+    const row={id:pointId,operator_id:actor.id,objective_id:s.objective_id,
+      latitude,longitude,accuracy_meters:accuracy,recorded_at};
+    const saved=await db.from('gps_tracking').insert(row);
+    if(saved.error){
+      if(saved.error.code!=='23505') return fail('Punto pendiente.');
+      const prior=await db.from('gps_tracking').select('id').eq('id',pointId)
+        .eq('operator_id',actor.id).eq('objective_id',s.objective_id)
+        .eq('recorded_at',recorded_at).eq('latitude',latitude).eq('longitude',longitude)
+        .eq('accuracy_meters',accuracy).maybeSingle();
+      if(prior.error||!prior.data) return fail('Punto sin confirmar.',409);
     }
-
-    const operator_id = shiftData.operator_id;
-    const isUUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(operator_id);
-
-    // RESOLVE: Find actual resource ID, status, and active shift concurrently
-    const [resourceLookup, shiftLookup] = await Promise.all([
-      supabase
-        .from('resources')
-        .select('id, status, performance_data')
-        .or(`id.eq.${operator_id},assigned_to.eq.${operator_id}`)
-        .limit(1)
-        .maybeSingle(),
-      supabase
-        .from('guard_shifts')
-        .select('id, objective_id')
-        .eq('operator_id', operator_id)
-        .in('status', ['activo', 'active'])
-        .maybeSingle()
-    ]);
-
-    const res = resourceLookup.data;
-    let activeShift = shiftLookup.data;
-
-    let finalResourceId = operator_id;
-    let resourceStatus = '';
-    let existingPerfData: any = {};
-
-    if (res) {
-      finalResourceId = res.id;
-      resourceStatus = res.status;
-      existingPerfData = res.performance_data || {};
-
-      // If shift wasn't found with initial operator_id and finalResourceId differs, fallback query
-      if (!activeShift && finalResourceId !== operator_id) {
-        const { data: fallbackShift } = await supabase
-          .from('guard_shifts')
-          .select('id, objective_id')
-          .eq('operator_id', finalResourceId)
-          .in('status', ['activo', 'active'])
-          .maybeSingle();
-        activeShift = fallbackShift;
-      }
+    // Una lectura atrasada no debe desplazar la posición actual del mapa.
+    let mapUpdated=false;
+    if(timestamp>=Date.now()-90000){
+      try {
+        const quality=input.networkQuality;
+        const audit=quality && typeof quality.online_status==='string' && JSON.stringify(quality).length<=1024
+          ? {performance_data:{...actor.performance_data,network_audit:quality}}:{};
+        const map=await db.from('resources').update({...audit,latitude,longitude,accuracy,
+          speed:Number.isFinite(speed)?speed:null,heading:Number.isFinite(heading)?heading:null,
+          last_gps_update:recorded_at}).eq('id',actor.id).eq('assigned_to',user.id)
+          .eq('current_shift_id',shiftData.id).eq('current_objective_id',s.objective_id)
+          .or('last_gps_update.is.null,last_gps_update.lt.'+recorded_at).select('id').maybeSingle();
+        mapUpdated=!!map.data&&!map.error;
+      } catch { /* el punto ya fue guardado */ }
     }
-
-    if (resourceStatus === 'baja') {
-      return NextResponse.json({ 
-        success: false, 
-        warning: 'Transmission ignored: Resource is set to baja. Access revoked.' 
-      });
-    }
-
-    // SAFETY CHECK: Verify the resource has an active shift
-    if (!activeShift) {
-      // PRIVACY ENFORCEMENT: DO NOT log any points if the resource is not on an active shift.
-      return NextResponse.json({ 
-        success: false, 
-        warning: 'Transmission ignored: No active shift found for this resource. Privacy protected.' 
-      });
-    }
-
-    // Use current objective from shift if not provided in payload
-    const finalObjectiveId = objective_id || activeShift.objective_id;
-
-    // 1. Prepare async tasks without awaiting them sequentially
-    const tasks: any[] = [];
-
-    // Track the log entry silently (no select needed)
-    tasks.push(
-      supabase.from('gps_tracking').insert({
-        operator_id: finalResourceId,
-        latitude,
-        longitude,
-        accuracy,
-        objective_id: finalObjectiveId,
-        recorded_at: new Date().toISOString()
-      })
-    );
-
-    // Prepare network audit structure
-    const updatedPerfData = {
-      ...(typeof existingPerfData === 'object' && existingPerfData ? existingPerfData : {}),
-      network_audit: networkQuality || existingPerfData?.network_audit || {
-        online_status: 'online',
-        timestamp: new Date().toISOString()
-      }
-    };
-
-    // 2. Update resource status (auto-restored to 'activo') and position for live map display
-    const updatePayload: any = { 
-      latitude, 
-      longitude,
-      accuracy,
-      speed,
-      heading,
-      last_gps_update: new Date().toISOString(),
-      status: 'activo',
-      performance_data: updatedPerfData
-    };
-
-    if (finalObjectiveId) {
-      updatePayload.current_objective_id = finalObjectiveId;
-    }
-
-    let updateQuery = supabase.from('resources').update(updatePayload).eq('id', finalResourceId);
-    tasks.push(updateQuery);
-
-    // Execute in parallel mapping to catch potential errors without crashing the main flow
-    await Promise.allSettled(tasks);
-
-    return NextResponse.json({ success: true, recorded_at: updatePayload.last_gps_update });
-  } catch (error: any) {
-    console.error("Tracking Update Error:", error);
-    return NextResponse.json({ error: error.message || 'Internal Server Error' }, { status: 500 });
-  }
+    return reply({success:true,pointId,recorded_at,mapUpdated});
+  } catch { return fail('Punto pendiente.'); }
 }

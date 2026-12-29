@@ -139,6 +139,8 @@ export default function FichajePage() {
   
   // Handoff state
   const [showHandoffModal, setShowHandoffModal] = useState(false);
+  const [inventoryError,setInventoryError]=useState(false);
+  const closing=React.useRef(false);
   const [loadingHandoff, setLoadingHandoff] = useState(false);
   const [handoffNotes, setHandoffNotes] = useState('');
   const [objectiveItems, setObjectiveItems] = useState<any[]>([]);
@@ -419,11 +421,10 @@ export default function FichajePage() {
     if (locating || isSubmitting) return;
 
     if (isShiftActive) {
+      const objId=(shiftData as any)?.objective_id;
+      if(!objId || !shiftId) return alert('Verificá el turno con supervisión.');
       setShowHandoffModal(true);
-      const objId = assignedObjective?.id || (shiftData as any)?.objective_id || (shiftData as any)?.current_objective_id;
-      if (objId) {
-        await fetchObjectiveItems(objId);
-      }
+      await fetchObjectiveItems(objId);
       return;
     }
 
@@ -485,30 +486,7 @@ export default function FichajePage() {
     if(!isShiftActive && !hasConsent) return;
     setLocating(true);
 
-    if (isShiftActive) {
-      try {
-        const res = await fetch('/api/shifts/checkout', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            shift_id: shiftId,
-            latitude: location?.lat,
-            longitude: location?.lng
-          })
-        });
-        
-        if (!res.ok) throw new Error('Error al finalizar turno');
-      } catch (e: any) {
-        console.error("Checkout error:", e);
-        alert(e.message || "Error al finalizar turno.");
-        setLocating(false);
-        return;
-      }
-      endShift();
-      setLocating(false);
-      setGpsProgress({ accuracy: null, count: 0 });
-      return;
-    }
+    if(isShiftActive){setLocating(false);return;}
 
     // Usar únicamente el observador del mapa hasta confirmar la entrada.
     cancelWait();
@@ -541,19 +519,22 @@ export default function FichajePage() {
     if (!objId) return [];
     try {
       setLoadingHandoff(true);
-      const { data } = await supabase
+      setInventoryError(false);
+      setObjectiveItems([]);
+      const { data,error } = await supabase
         .from('resource_inventory')
         .select('*')
         .eq('objective_id', objId)
         .neq('status', 'baja');
-      const items = data || [];
+      if(error||!data) throw Error();
+      const items = data;
       setObjectiveItems(items);
       const initial: Record<string, string> = {};
       items.forEach(item => initial[item.id] = 'operativo');
       setItemConditions(initial);
       return items;
     } catch (e) {
-      console.error(e);
+      setInventoryError(true);
       return [];
     } finally {
       setLoadingHandoff(false);
@@ -561,44 +542,40 @@ export default function FichajePage() {
   };
 
   const submitHandoffAndCheckout = async () => {
+    if(closing.current||!isShiftActive||!shiftId||loadingHandoff||inventoryError) return;
+    closing.current=true;
+    setIsSubmitting(true);
     try {
-      setIsSubmitting(true);
-      const objId = assignedObjective?.id || (shiftData as any)?.objective_id || (shiftData as any)?.current_objective_id;
-
-      if (objId && objectiveItems.length > 0) {
-        const items = objectiveItems.map(item => ({
-          item_id: item.id,
-          name: getItemDisplayName(item),
-          condition: itemConditions[item.id] || 'operativo',
-        }));
-        await fetch('/api/inventory/handoff', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            objective_id: objId,
-            resource_id: OPERATOR_ID,
-            shift_id: shiftId,
-            items
-          })
-        });
-      }
-
-      if (handoffNotes.trim() && objId) {
-        await supabase.from('guard_book_entries').insert({
-          objective_id: objId,
-          operator_id: OPERATOR_ID,
-          entry_type: 'fichaje',
-          content: `RELEVO Y CIERRE DE TURNO — ${handoffNotes.trim()}`,
-          urgency: 'normal'
-        });
-      }
-
+      const {data:{session}}=await supabase.auth.getSession();
+      if(!session||!sameAccount(session.user,user)) throw Error('Verificá tu sesión antes de cerrar.');
+      let pending:number|null=null;
+      try {
+        const {db}=await import('@/lib/db');
+        pending=await db.gps_points.where('shift_id').equals(shiftId)
+          .and(p=>p.status==='pending' && p.operator_id===(shiftData as any)?.operator_id).count();
+      } catch { /* Mantener la posibilidad de salir si falla la memoria local. */ }
+      if(pending!==0 && !confirm((pending===null?'No se pudo verificar el GPS local.':
+        'Quedan '+pending+' puntos GPS sin enviar.')+
+        ' Si cerrás ahora el recorrido puede quedar incompleto. Cancelá para esperar la sincronización. ¿Cerrar igual?')) return;
+      const items=objectiveItems.map(item=>({item_id:item.id,name:getItemDisplayName(item),
+        condition:itemConditions[item.id]}));
+      const res=await fetch('/api/shifts/checkout',{
+        method:'POST',cache:'no-store',
+        headers:{'Content-Type':'application/json',Authorization:'Bearer '+session.access_token},
+        body:JSON.stringify({...fixRef.current,shift_id:shiftId,notes:handoffNotes.trim(),items})
+      });
+      const data=await res.json().catch(()=>null);
+      if(!res.ok || data?.shift?.id!==shiftId || data.shift.status!=='completado' || !data.shift.checkout_time)
+        throw Error(data?.message||'No se confirmó el cierre. Verificá el turno.');
+      if(data.warning) alert(data.warning);
       setShowHandoffModal(false);
       setHandoffNotes('');
-      await handleClock();
-    } catch (e: any) {
-      alert("Error al enviar el reporte.");
+      endShift();
+      setGpsProgress({accuracy:null,count:0});
+    } catch(e){
+      alert(e instanceof Error && !(e instanceof TypeError)?e.message:'No se confirmó el cierre. Revisá la conexión y reintentá.');
     } finally {
+      closing.current=false;
       setIsSubmitting(false);
     }
   };
@@ -1095,7 +1072,7 @@ export default function FichajePage() {
                   <h2 className={cn("text-3xl text-premium tracking-tight", theme === 'dark' ? "text-white" : "text-gray-900")}>Reporte Final</h2>
                   <p className="text-[10px] text-blue-600 font-black uppercase mt-2 tracking-[0.2em] opacity-60">Control de Inventario Operativo</p>
                 </div>
-                <button onClick={() => setShowHandoffModal(false)} className={cn("w-14 h-14 rounded-2xl flex items-center justify-center transition-all", theme === 'dark' ? "bg-white/5 text-white" : "bg-gray-100 text-gray-400")}>
+                <button disabled={loadingHandoff || isSubmitting} onClick={() => setShowHandoffModal(false)} className={cn("w-14 h-14 rounded-2xl flex items-center justify-center transition-all", theme === 'dark' ? "bg-white/5 text-white" : "bg-gray-100 text-gray-400")}>
                   <X size={28} />
                 </button>
               </div>
@@ -1106,6 +1083,10 @@ export default function FichajePage() {
                     <div className="w-8 h-8 border-4 border-blue-500 border-t-transparent rounded-full animate-spin mx-auto mb-4" />
                     <p className="text-xs font-bold uppercase tracking-widest text-gray-400">Verificando inventario asignado al puesto...</p>
                   </div>
+                ) : inventoryError ? (
+                  <button onClick={()=>fetchObjectiveItems((shiftData as any)?.objective_id)}>
+                    No se pudo verificar el inventario. Tocá para reintentar.
+                  </button>
                 ) : objectiveItems.length === 0 ? (
                   <div className="p-8 text-left bg-emerald-500/10 border border-emerald-500/20 rounded-[2.5rem] space-y-4">
                     <div className="flex items-center gap-3">
@@ -1172,7 +1153,7 @@ export default function FichajePage() {
               <Button 
                 className="w-full h-18 rounded-[2rem] text-[11px] font-black uppercase tracking-[0.3em] shadow-2xl bg-red-600 hover:bg-red-700 text-white border-none"
                 onClick={submitHandoffAndCheckout}
-                disabled={isSubmitting || loadingHandoff}
+                disabled={isSubmitting || loadingHandoff || inventoryError}
               >
                 {isSubmitting ? 'Procesando Relevo...' : 'Confirmar y Finalizar Turno'}
               </Button>

@@ -1,6 +1,7 @@
 import Dexie, { Table } from 'dexie';
 
 export interface GPSPoint {
+  pointId?: string;
   id?: number;
   shift_id: string;
   operator_id: string;
@@ -13,6 +14,7 @@ export interface GPSPoint {
   timestamp: number;
   status: 'pending' | 'synced';
   error_count?: number;
+  retryAt?: number;
 }
 
 export class SevenZeroFourDB extends Dexie {

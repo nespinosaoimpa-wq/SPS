@@ -1,195 +1,119 @@
-import { createServiceClient } from '@/lib/supabase-server';
-import { NextResponse } from 'next/server';
+import {shiftTime} from '@/lib/shift-time';
+import {usableFix} from '@/lib/checkin-location';
+import {accountClient,linkedAccount,personalRole} from '@/lib/operator-account';
+import {uuid} from '@/lib/book-feed';
 
-const STANDARD_SHIFT_MINUTES = 480; // 8 horas
+const reply=(body:unknown,status=200)=>Response.json(body,{status,headers:{'Cache-Control':'private, no-store'}});
+const fail=(message:string,status=503)=>reply({success:false,message},status);
 
-export async function POST(request: Request) {
+export async function POST(request:Request){
+  const token=request.headers.get('authorization')?.match(/^Bearer (\S+)$/i)?.[1];
+  if(!token) return fail('Ingresá con tu cuenta personal.',401);
+  const input=await request.json().catch(()=>null);
   try {
-    const { shift_id, latitude, longitude } = await request.json();
-    
-    // Handle demo mode
-    if (!shift_id || shift_id.startsWith('demo-shift-')) {
-       return NextResponse.json({ 
-         shift: { id: shift_id, status: 'completado' } 
-       });
-    }
+    const db=accountClient(token);
+    const {data:{user},error}=await db.auth.getUser(token);
+    if(error || !user) return fail('No se pudo verificar la sesión.',401);
+    const actor=await linkedAccount(db,user);
+    if(!actor || personalRole(actor)!=='operador') return fail('Verificá tu legajo.',403);
+    const ids=[actor.id,user.id];
+    const id=input?.shift_id;
+    if(!uuid(id)) return fail('Falta el turno.',400);
+    const fields='id,operator_id,resource_id,objective_id,status,checkin_time,checkout_time,duration_minutes,overtime_minutes';
+    const {data:s,error:lookup}=await db.from('guard_shifts').select(fields)
+      .eq('id',id).in('operator_id',ids).maybeSingle();
+    if(lookup) return fail('No se pudo verificar el turno.');
+    if(!s || !ids.includes(s.operator_id) || (s.resource_id!=null&&!ids.includes(s.resource_id)))
+      return fail('El turno no coincide con tu cuenta.',403);
+    if(s.status==='completado' && s.checkout_time)
+      return reply({shift:s,warning:'El turno ya estaba cerrado. Verificá el relevo con supervisión.'});
+    const now=Date.now(),start=Date.parse(s.checkin_time);
+    if(!['activo','active'].includes(s.status)||s.checkout_time||!Number.isFinite(start)||start>now||
+      !s.objective_id||s.objective_id!==actor.current_objective_id||
+      (actor.current_shift_id && actor.current_shift_id!==id))
+      return fail('Consultá con supervisión para revisar el turno.',409);
+    const inventory=await db.from('resource_inventory').select('id',{count:'exact'})
+      .eq('objective_id',s.objective_id).neq('status','baja');
+    const items=input.items;
+    if(inventory.error||!inventory.data||inventory.data.length!==inventory.count||
+      !Array.isArray(items)||items.length!==inventory.count||
+      new Set(items.map(i=>i?.item_id)).size!==items.length||
+      items.some(i=>!inventory.data.some(row=>row.id===i?.item_id)||
+        !['operativo','roto','faltante'].includes(i.condition)||typeof i.name!=='string'))
+      return fail('Actualizá y verificá el inventario antes de cerrar.',409);
+    const events=await db.from('geofencing_incidents').select('exit_at,return_at',{count:'exact'}).eq('shift_id',id);
+    if(events.error||!events.data||events.count!==events.data.length)
+      return fail('No se pudieron verificar las salidas. Reintentá el cierre.');
+    const {netMins:durationMinutes,netHours}=shiftTime(start,now,events.data);
+    const overtimeMinutes=Math.max(0,durationMinutes-480);
+    const stamp=new Date(now).toISOString();
+    const fix=usableFix(input,150,now)?input:null;
+    const latitude=fix?.latitude??null,longitude=fix?.longitude??null;
+    let update=db.from('guard_shifts').update({
+      checkout_time:stamp,checkout_latitude:latitude,checkout_longitude:longitude,
+      status:'completado',duration_minutes:durationMinutes,overtime_minutes:overtimeMinutes,total_hours:netHours
+    }).eq('id',id).eq('operator_id',s.operator_id).eq('objective_id',s.objective_id)
+      .eq('status',s.status).is('checkout_time',null);
+    update=s.resource_id==null?update.is('resource_id',null):update.eq('resource_id',s.resource_id);
+    const {data:shift,error:save}=await update.select(fields).maybeSingle();
+    if(save||!shift) return fail('No se confirmó el cierre. Verificá el estado del turno.',409);
 
-    const supabase = createServiceClient();
-
-    // 1. Get the current shift to calculate duration
-    const { data: currentShift, error: fetchError } = await supabase
-      .from('guard_shifts')
-      .select('*')
-      .eq('id', shift_id)
-      .single();
-
-    if (fetchError || !currentShift) {
-      return NextResponse.json({ error: 'Turno no encontrado' }, { status: 404 });
-    }
-
-    // 2. Calculate hours worked deducting abandonment time from geofencing_incidents
-    const checkoutTime = new Date().toISOString();
-    const checkinTime = new Date(currentShift.checkin_time);
-    const durationMs = new Date(checkoutTime).getTime() - checkinTime.getTime();
-
-    const { data: incidents } = await supabase
-      .from('geofencing_incidents')
-      .select('exit_at, return_at')
-      .eq('shift_id', shift_id);
-
-    let totalAbandonedMs = 0;
-    if (incidents && incidents.length > 0) {
-      incidents.forEach((inc: any) => {
-        const exitMs = new Date(inc.exit_at).getTime();
-        const returnMs = inc.return_at ? new Date(inc.return_at).getTime() : Date.now();
-        if (returnMs > exitMs) {
-          totalAbandonedMs += (returnMs - exitMs);
-        }
-      });
-    }
-
-    const netDurationMs = Math.max(0, durationMs - totalAbandonedMs);
-    const durationMinutes = Math.round(netDurationMs / 60000);
-    const totalHours = parseFloat((netDurationMs / 3600000).toFixed(2));
-    const overtimeMinutes = Math.max(0, durationMinutes - STANDARD_SHIFT_MINUTES);
-
-    // 3. Update the shift record with calculated hours
-    //    Strategy: try with total_hours first; if that fails (column not migrated yet),
-    //    retry without it so checkout NEVER fails due to schema mismatch.
-    let shift: any = null;
-    const basePayload: Record<string, any> = {
-      checkout_time: checkoutTime,
-      checkout_latitude: latitude,
-      checkout_longitude: longitude,
-      status: 'completado',
-      duration_minutes: durationMinutes,
-      overtime_minutes: overtimeMinutes,
-    };
-
-    const { data: shiftFull, error: shiftErrorFull } = await supabase
-      .from('guard_shifts')
-      .update({ ...basePayload, total_hours: totalHours })
-      .eq('id', shift_id)
-      .select()
-      .single();
-
-    if (shiftErrorFull) {
-      // Column may not exist yet — fallback without total_hours
-      console.warn('[CHECKOUT] total_hours update failed, retrying without it:', shiftErrorFull.message);
-      const { data: shiftFallback, error: shiftErrorFallback } = await supabase
-        .from('guard_shifts')
-        .update(basePayload)
-        .eq('id', shift_id)
-        .select()
-        .single();
-      if (shiftErrorFallback) throw shiftErrorFallback;
-      shift = shiftFallback;
-    } else {
-      shift = shiftFull;
-    }
-
-    // 4. Update objective to clear coverage status (Instant Realtime trigger)
-    if (currentShift.objective_id) {
-      await supabase
-        .from('objectives')
-        .update({
-          manned_status: 'Activo',
-          current_operator_id: null
-        })
-        .eq('id', currentShift.objective_id);
-    }
-
-    // 5. Update resource back to disponible and clear objective
-    if (currentShift.operator_id) {
-      const isUUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(currentShift.operator_id);
-      const orConditions = [`id.eq.${currentShift.operator_id}`];
-      if (isUUID) {
-        orConditions.push(`assigned_to.eq.${currentShift.operator_id}`);
-      }
-      
-      await supabase
-        .from('resources')
-        .update({ 
-          status: 'disponible',
-          current_shift_id: null,
-          latitude: null,
-          longitude: null
-        })
-        .or(orConditions.join(','));
-    }
-
-    // 5. PostGIS: Consolidate route and simplify
-    try {
-      // 5.1 Fetch points from the 'Hot' tracking table
-      const { data: points } = await supabase
-        .from('gps_tracking')
-        .select('*')
-        .eq('operator_id', currentShift.operator_id)
-        .gte('recorded_at', currentShift.checkin_time)
-        .lte('recorded_at', checkoutTime)
-        .order('recorded_at', { ascending: true });
-
-      if (points && points.length > 1) {
-        // 5.2 Map Matching (Optional/Best Effort)
-        let matchedPoints = points;
-        try {
-          const coordinates = points.map(p => `${p.longitude},${p.latitude}`).join(';');
-          const mapboxToken = process.env.NEXT_PUBLIC_MAPBOX_ACCESS_TOKEN;
-          
-          if (mapboxToken && points.length <= 100) { // Mapbox limit per request
-            const matchRes = await fetch(`https://api.mapbox.com/matching/v5/mapbox/driving/${coordinates}?access_token=${mapboxToken}&geometries=geojson&overview=full`);
-            if (matchRes.ok) {
-              const matchData = await matchRes.json();
-              if (matchData.matchings && matchData.matchings[0]) {
-                console.log('[CHECKOUT] Map Matching successful');
-                // We could use the GeoJSON from Mapbox directly, but to keep history granular,
-                // we'll store the raw points for now and rely on the SQL consolidation.
-                // In a future phase, we can store the Mapbox GeoJSON as the 'gold' route.
-              }
-            }
-          }
-        } catch (matchErr) {
-          console.warn('[CHECKOUT] Map Matching failed, using raw points');
-        }
-
-        // 5.3 Transfer to 'Cold' history table as PostGIS geometries
-        const historyPoints = points.map(p => ({
-          shift_id: shift_id,
-          operator_id: currentShift.operator_id,
-          location: `POINT(${p.longitude} ${p.latitude})`,
-          accuracy: p.accuracy,
-          recorded_at: p.recorded_at
-        }));
-
-        await supabase.from('gps_history').insert(historyPoints);
-
-        // 5.4 Trigger SQL Consolidation (MakeLine + Simplify)
-        await supabase.rpc('consolidate_patrol_route', { p_shift_id: shift_id });
-      }
-    } catch (e) {
-      console.error('[CHECKOUT] PostGIS consolidation error:', e);
-    }
-
-    // 6. Insert auto checkout log in guard book (best-effort, non-blocking)
-    if (currentShift.objective_id) {
+    const pending:string[]=[];
+    if(items.length){
       try {
-        await supabase.from('guard_book_entries').insert({
-          objective_id: currentShift.objective_id,
-          operator_id: currentShift.operator_id,
-          entry_type: 'fichaje',
-          content: `CIERRE DE TURNO — Duración: ${Math.floor(durationMinutes / 60)}h ${durationMinutes % 60}m${overtimeMinutes > 0 ? ` (Horas extra: ${Math.floor(overtimeMinutes / 60)}h ${overtimeMinutes % 60}m)` : ''}`,
-          latitude: (latitude && !isNaN(Number(latitude))) ? Number(latitude) : null,
-          longitude: (longitude && !isNaN(Number(longitude))) ? Number(longitude) : null,
-          urgency: 'normal',
+        const report=await db.from('inventory_handoffs').insert({
+          shift_id:id,objective_id:s.objective_id,resource_id:actor.id,items
         });
-      } catch (logErr) {
-        console.warn('[CHECKOUT] Guard book entry insert non-fatal error:', logErr);
+        if(report.error) throw Error();
+        for(const status of ['operativo','roto','faltante']){
+          const group=items.filter(i=>i.condition===status);
+          if(!group.length) continue;
+          const result=await db.from('resource_inventory').update({status,updated_at:stamp})
+            .eq('objective_id',s.objective_id).neq('status','baja').in('id',group.map(i=>i.item_id)).select('id');
+          if(result.error||result.data?.length!==group.length) pending.push('estado de elementos');
+        }
+      } catch { pending.push('inventario'); }
+      const alerts=items.filter(i=>i.condition!=='operativo').map(i=>({
+        objective_id:s.objective_id,operator_id:actor.id,resource_id:actor.id,entry_type:'incidente',
+        content:'ALERTA INVENTARIO — '+i.name+' reportado como '+i.condition,urgency:'alta'
+      }));
+      if(alerts.length){
+        try {
+          if((await db.from('guard_book_entries').insert(alerts)).error) pending.push('alertas');
+        } catch { pending.push('alertas'); }
       }
     }
-
-    return NextResponse.json({ shift, durationMinutes, overtimeMinutes });
-  } catch (error: any) {
-    console.error('[CHECKOUT]', error);
-    return NextResponse.json({ error: error.message || 'Internal Server Error' }, { status: 500 });
+    try {
+      const resource=await db.from('resources').update({status:'disponible',current_shift_id:null,
+        latitude:null,longitude:null}).eq('id',actor.id).eq('assigned_to',user.id)
+        .eq('current_shift_id',id).select('id').single();
+      if(resource.error||!resource.data) pending.push('legajo');
+    } catch { pending.push('legajo'); }
+    try {
+      const note=typeof input.notes==='string'?input.notes.trim():'';
+      const log=await db.from('guard_book_entries').insert({
+        objective_id:s.objective_id,operator_id:actor.id,resource_id:actor.id,entry_type:'fichaje',
+        content:'CIERRE DE TURNO — Duración: '+Math.floor(durationMinutes/60)+'h '+durationMinutes%60+'m'+
+          (overtimeMinutes?' (extra: '+overtimeMinutes+' min)':'')+(note?'\nRELEVO — '+note:''),
+        latitude,longitude,urgency:'normal'
+      });
+      if(log.error) pending.push('libro');
+    } catch { pending.push('libro'); }
+    try {
+      const points=await db.from('gps_tracking').select('longitude,latitude,accuracy_meters,recorded_at',{count:'exact'})
+        .eq('operator_id',actor.id).eq('objective_id',s.objective_id)
+        .gte('recorded_at',s.checkin_time).lte('recorded_at',stamp).order('recorded_at');
+      if(points.error||!points.data?.length||points.count!==points.data.length) throw Error();
+      const history=await db.from('gps_history').insert(points.data.map(p=>({
+        shift_id:id,operator_id:actor.id,location:'POINT('+p.longitude+' '+p.latitude+')',
+        accuracy:p.accuracy_meters,recorded_at:p.recorded_at
+      })));
+      if(history.error || points.data.length<2 ||
+         (await db.rpc('consolidate_patrol_route',{p_shift_id:id})).error) throw Error();
+    } catch { pending.push('recorrido'); }
+    return reply({shift,durationMinutes,overtimeMinutes,pending,warning:pending.length?
+      'Turno cerrado. Avisá a supervisión para revisar '+pending.join(', ')+'. No repitas el cierre.':null});
+  } catch {
+    return fail('No se pudo confirmar la salida. Revisá la conexión y el turno.');
   }
 }
