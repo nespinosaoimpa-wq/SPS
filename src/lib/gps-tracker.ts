@@ -585,17 +585,38 @@ export class GPSTracker {
     try {
       const id = await db.gps_points.add(point);
       if (navigator.onLine) {
-        const success = await this.transmitToServer(point);
-        if (success) {
-          await db.gps_points.update(id!, { status: 'synced' });
-        }
+        await this.sendStoredPoint(id);
       }
-      this.onUpdate(data);
+      if(this.isRunning) this.onUpdate(data);
     } catch (e) {}
   }
 
-  private async transmitToServer(point: GPSPoint): Promise<boolean> {
+  // Evitar envíos simultáneos desde el alta, la reconexión y el temporizador.
+  private static sending=new Set<number>();
+  private async sendStoredPoint(id:number){
+    if(!this.isRunning || GPSTracker.sending.has(id)) return;
+    GPSTracker.sending.add(id);
     try {
+      const row=await db.gps_points.get(id);
+      if(this.isRunning && row?.status==='pending' && row.shift_id===this.shiftId &&
+        row.operator_id===this.operatorId && (!row.retryAt || row.retryAt<=Date.now())){
+        const pointId=await this.transmitToServer(row);
+        if(pointId){
+          await db.gps_points.update(id,{status:'synced',pointId});
+        }else{
+          const error_count=(row.error_count||0)+1;
+          const delay=error_count===1?0:Math.min(300000,15000*2**Math.min(5,error_count-2));
+          await db.gps_points.update(id,{error_count,retryAt:Date.now()+delay});
+        }
+      }
+    } finally {
+      GPSTracker.sending.delete(id);
+    }
+  }
+
+  private async transmitToServer(point: GPSPoint): Promise<string|false> {
+    try {
+      if(!this.isRunning||point.shift_id!==this.shiftId||point.operator_id!==this.operatorId)return false;
       const response = await fetch('/api/tracking/update', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -611,7 +632,10 @@ export class GPSTracker {
           networkQuality: getNetworkQualityInfo()
         })
       });
-      return response.ok;
+      if(!response.ok) return false;
+      const ack=await response.json();
+      return ack?.success===true && typeof ack.pointId==='string' && !!ack.pointId && ack.shiftId===point.shift_id &&
+        Date.parse(ack.recorded_at)===Math.trunc(point.timestamp)?ack.pointId:false;
     } catch (e) {
       return false;
     }
@@ -629,15 +653,18 @@ export class GPSTracker {
   }
 
   private async syncPendingPoints() {
-    if (this.isSyncing) return;
-    const pending = await db.gps_points.where('status').equals('pending').limit(50).toArray();
-    if (pending.length === 0) return;
+    if (this.isSyncing || !this.isRunning) return;
     this.isSyncing = true;
     try {
-      await Promise.all(pending.map(async (p) => {
-        const ok = await this.transmitToServer(p);
-        if (ok) await db.gps_points.update(p.id!, { status: 'synced' });
-      }));
+      if(!navigator.onLine) return;
+      const pending=await db.gps_points.where('shift_id').equals(this.shiftId)
+        .and(p=>p.status==='pending' && p.operator_id===this.operatorId && (!p.retryAt||p.retryAt<=Date.now())).limit(50).toArray();
+      for(const p of pending){
+        if(!navigator.onLine || !this.isRunning) break;
+        if(p.id!=null) await this.sendStoredPoint(p.id);
+      }
+    } catch {
+      // La próxima sincronización vuelve a consultar los puntos pendientes.
     } finally {
       this.isSyncing = false;
     }
