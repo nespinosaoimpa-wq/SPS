@@ -5,6 +5,8 @@ const {fixture,data}=require('../tests/fixtures/libro-704.cjs');
 const records=data.map((row,i)=>({...row,content:'PRUEBA-'+(i+1)+'-FIN'}));
 globalThis.makeReader=role=>fixture(role,'active',records);
 globalThis.testRows=records;
+globalThis.second={email:'b@example.invalid',id:'11111111-2222-4333-8444-000000000801',token:'second'};
+globalThis.nextReader=role=>fixture(role,'active',[{...records[0],resource_id:globalThis.second.id,content:'TURNO NUEVO'}],globalThis.second);
 globalThis.mode='valid';
 const tmp=fs.mkdtempSync(path.join(require('node:os').tmpdir(),'sps-ui-'));
 fs.writeFileSync(path.join(tmp,'motion.js'),"const React=require('react');export const motion=new Proxy({},{get:(_,k)=>k});export const AnimatePresence=React.Fragment");
@@ -12,12 +14,12 @@ const aliases=Object.fromEntries(['@/lib/supabase','@/components/providers/AuthP
 fs.writeFileSync(aliases['next/link'],`
 export const user={email:'test@example.invalid',id:'guard'};
 const shiftData={operator_id:'guard',objective_id:'11111111-2222-4333-8444-000000000900'};
-const session=()=>globalThis.mode==='pin'?null:{user:globalThis.mode==='handoff'?{...user,id:'other'}:user,access_token:'valid'};
-export const useAuth=()=>({user,session:session()}),useShift=()=>({shiftData,isShiftActive:true,theme:'light'});
+const session=()=>globalThis.mode==='second'?{user:globalThis.second,access_token:'second'}:globalThis.mode==='pin'?null:{user:globalThis.mode==='handoff'?{...user,id:'other'}:user,access_token:'valid'};
+export const useAuth=()=>({user:globalThis.mode==='second'?globalThis.second:user,session:session()}),useShift=()=>({shiftData:globalThis.mode==='second'?{...shiftData,operator_id:globalThis.second.id}:shiftData,isShiftActive:true,theme:'light'});
 export const resolveOperatorProfileDirect=async()=>null;
 export default 'a';
 export const supabase={auth:{getSession:async()=>({data:{session:session()}})},
-  channel:()=>({on(_,f,cb){if(f.table==='guard_book_entries')globalThis.send=cb;return this},subscribe(cb){cb('SUBSCRIBED')}}),
+  channel:()=>({on(_,f,cb){if(f.table==='guard_book_entries')globalThis.send=cb;return this},subscribe(cb){globalThis.status704=cb;cb('SUBSCRIBED')}}),
   removeChannel:()=>{}};
 `);
 const src=`
@@ -57,15 +59,52 @@ async function run(){
       await wait();
       check(draft.value==='BORRADOR DEL TURNO','carga de borrador');
     }
+    const notify=globalThis.status704;
+    notify('CHANNEL_ERROR');await wait();
+    check(document.body.innerText.includes('interrumpida'),'aviso de corte');
+    globalThis.testRows[0].content='RECUPERADA';
+    globalThis.readMock=globalThis.makeReader(Component===Manager?'Gerente':'vigilador');
+    notify('SUBSCRIBED');notify('SUBSCRIBED');await wait();await wait();
+    check(document.body.innerText.includes('RECUPERADA')&&!document.body.innerText.includes('interrumpida'),'recuperación sin evento');
+    check(reads.filter(r=>!r.catalog).length===4 && !reads.at(-1).cursor,'una sola primera página');
+    if(Component===Operator)check(draft.value==='BORRADOR DEL TURNO' && draft===document.body.find(b=>b.tagName==='TEXTAREA'),'borrador del mismo guardia');
+    window.fire('offline');await wait();
+    check(document.body.innerText.includes('Sin conexión'),'aviso de red');
+    window.fire('online');window.fire('online');await wait();
+    check(reads.filter(r=>!r.catalog).length===5 && document.body.innerText.includes('RECUPERADA'),'retorno de red');
+    notify('TIMED_OUT');
+    globalThis.readMock=async()=>({code:503,error:'Servicio de prueba interrumpido'});
+    notify('SUBSCRIBED');await wait();
+    check(document.body.innerText.includes('Servicio de prueba interrumpido'),'error de recuperación visible');
+    globalThis.readMock=globalThis.makeReader(Component===Manager?'Gerente':'vigilador');
+    const retry=document.body.find(b=>b.tagName==='BUTTON' && b.innerText.includes('Reintentar'));
+    check(retry,'reintento disponible');retry.click();await wait();
+    check(document.body.innerText.includes('RECUPERADA'),'recuperación manual');
+    if(Component===Operator)check(draft.value==='BORRADOR DEL TURNO','borrador tras falla');
+    const lastChannel=globalThis.status704;
+    let resume;
+    const reader=globalThis.readMock;
+    globalThis.readMock=async(...args)=>{
+      await new Promise(resolve=>resume=resolve);
+      return reader(...args);
+    };
+    globalThis.send({new:{id}});await wait();
+    check(!!resume,'lectura en curso');
+    globalThis.mode='second';
+    globalThis.readMock=globalThis.nextReader(Component===Manager?'Gerente':'vigilador');
+    root.render(<Component/>);await wait();
+    resume();lastChannel('SUBSCRIBED');await wait();
+    check(document.body.innerText.includes('TURNO NUEVO')&&!document.body.innerText.includes('RECUPERADA'),'respuesta tardía del primer usuario');
+    if(Component===Operator)check(!document.body.find(b=>b.tagName==='TEXTAREA').value,'nuevo guardia sin borrador de A');
     for(const mode of ['pin','handoff']){
       globalThis.mode=mode;
       root.render(<Component/>);await wait();
-      check(!document.body.innerText.includes('CAMBIO') && document.body.innerText.includes('sesión verificada'),mode);
+      check(!document.body.innerText.includes('TURNO NUEVO') && document.body.innerText.includes('sesión verificada'),mode);
       if(Component===Operator){
         const field=document.body.find(b=>b.tagName==='TEXTAREA');
         check(field && field!==draft && !field.value,'sin borrador ajeno');
       }
-      check(reads.filter(r=>!r.catalog).length===3,'sin consultas al perder sesión');
+      check(reads.filter(r=>!r.catalog).length===9,'sin consultas al perder sesión');
     }
     globalThis.testRows[0].content='PRUEBA-1-FIN';
   }
@@ -111,7 +150,9 @@ try{
     createTextNode:t=>new Element('#text',t),addEventListener(){},removeEventListener(){}};
   document.body=new Element('main');
   document.documentElement=new Element('html');
-  global.window={HTMLIFrameElement:class{},addEventListener(){},removeEventListener(){},document};
+  const events=new EventTarget();
+  global.window={HTMLIFrameElement:class{},addEventListener:events.addEventListener.bind(events),
+    removeEventListener:events.removeEventListener.bind(events),fire:name=>events.dispatchEvent(new Event(name)),document};
   document.defaultView=window;
   require(path.join(tmp,'ui.js'));
 }finally{fs.rmSync(tmp,{force:true,recursive:true})}

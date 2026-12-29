@@ -17,12 +17,12 @@ const site={id:id(900),name:'Prueba',address:'Acceso'};
 const bytes=o=>Buffer.byteLength(JSON.stringify(o));
 const next={'next/server':{NextResponse:{json:(body,opts)=>({body,...opts})}}};
 const feed=compile('src/lib/book-feed.ts');
-function fixture(role='Gerente',status='active',records=data) {
-  const actor={...person,email:'test@example.invalid',role,status,current_objective_id:site.id};
+function fixture(role='Gerente',status='active',records=data,identity={email:'test@example.invalid',token:'valid',id:person.id}) {
+  const actor={...person,id:identity.id,email:identity.email,role,status,current_objective_id:site.id};
   const tables={resources:[actor],objectives:[site],guard_book_entries:records.map((r,i)=>({
     ...r,image_url:i===0?'https://example.invalid/picture':null,audio_url:i===0?'https://example.invalid/audio':null
   })),incidents:[{...data[0],id:id(700),entry_type:'incidente'}]};
-  const db={auth:{getUser:async token=>({data:{user:token==='valid'?{email:actor.email,email_confirmed_at:'ok'}:null}})},
+  const db={auth:{getUser:async token=>({data:{user:token===identity.token?{email:actor.email,email_confirmed_at:'ok'}:null}})},
     from(name){
       let rows=tables[name].slice(),fields=[],one=false;
       const q={
