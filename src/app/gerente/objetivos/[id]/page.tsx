@@ -227,7 +227,7 @@ export default function ObjectiveDetail() {
 
         // Fetch assigned guards via existing API
         try {
-          const allRes = await api.staff.list();
+          const allRes = await api.staff.assignments(String(id));
           setResources((allRes || []).filter((r: any) => r.current_objective_id === id && r.status !== 'baja'));
         } catch (e) { console.warn('Staff fetch failed:', e); }
 
@@ -299,7 +299,7 @@ export default function ObjectiveDetail() {
 
   const fetchAllStaff = async () => {
     try {
-      const data = await api.staff.list();
+      const data = await api.staff.assignments();
       setAllStaff((data || []).filter((r: any) => r.status !== 'baja'));
     } catch (err) {
       console.error("Error fetching staff:", err);
@@ -404,7 +404,7 @@ export default function ObjectiveDetail() {
         }
       }
 
-      const allRes = await api.staff.list();
+      const allRes = await api.staff.assignments(String(id));
       setResources((allRes || []).filter((r: any) => r.current_objective_id === id && r.status !== 'baja'));
       
       // Refresh programmed shifts

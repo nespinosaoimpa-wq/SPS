@@ -63,7 +63,7 @@ export default function GuardiaDashboard() {
     const fetchObjective = async () => {
       setLoading(true);
       try {
-        const profile = await resolveOperatorProfileDirect(OPERATOR_ID, user?.email);
+        const profile = await resolveOperatorProfileDirect(OPERATOR_ID, user?.email, true);
         if (profile) {
           setAssignedObjective(profile.assignedObjective);
 

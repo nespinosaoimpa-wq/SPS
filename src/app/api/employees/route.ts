@@ -50,7 +50,7 @@ function packMetadata(body: any, existingDocs: any[] = []) {
   return cleaned;
 }
 
-export async function GET() {
+export async function GET(request: Request) {
   try {
     if (!isConfigured) {
       return NextResponse.json([
@@ -59,6 +59,19 @@ export async function GET() {
     }
 
     const supabase = createServiceClient();
+
+    const params = new URL(request.url).searchParams;
+    if (params.get('view') === 'assignment') {
+      const objective = params.get('objective_id');
+      const columns = 'id,name,role,status,current_objective_id';
+      const position = ',latitude,longitude,speed,heading,last_gps_update,battery_level,accuracy,current_shift_id';
+      let query = supabase.from('resources').select(objective ? columns + position : columns)
+        .neq('status','baja').order('name');
+      if (objective) query = query.eq('current_objective_id',objective);
+      const {data,error}=await query;
+      if (error) throw error;
+      return NextResponse.json(data || [],{headers:{'Cache-Control':'private, no-store'}});
+    }
 
     const { data: rawData, error: fetchError } = await supabase
       .from('resources')
@@ -79,7 +92,7 @@ export async function GET() {
 
     return NextResponse.json(finalData, {
       headers: {
-        'Cache-Control': 'public, s-maxage=10, stale-while-revalidate=59'
+        'Cache-Control': 'private, no-store'
       }
     });
   } catch (error: any) {

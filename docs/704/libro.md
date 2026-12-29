@@ -59,3 +59,7 @@ El escenario inicial es una reconstrucción sintética del formato anterior. No 
 ## 6. Reversión y límites
 
 La rama no se fusionó. Para descartar la prueba basta con no promoverla. Si en el futuro se publica, conservar el identificador del despliegue estable verificado y restaurarlo ante regresión. Conciliar novedades de turnos abiertos. No borrar filas ni restaurar la base para revertir estas lecturas. No se cambió GPS, pánico, Hombre Vivo, sesiones, perfiles ni la escritura de novedades. Queda pendiente evaluar por separado el consumo de perfiles y personal.
+
+## 7. Seguimiento del 29 de diciembre
+
+[Ensayos de perfiles, personal y ambas pantallas del libro](perfiles.md). [Comparación con SIGPAD](https://github.com/nespinosaoimpa-wq/Si.Ge.S/blob/dev/docs/ingenieria/comparacion-libro-704.md). La tabla del apartado 4 corresponde al corte original.

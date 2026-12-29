@@ -52,6 +52,8 @@ export const api = {
     create: (data: any) => apiFetch('employees', { method: 'POST', body: JSON.stringify(data) }),
     update: (id: string, data: any) => apiFetch(`employees/${id}`, { method: 'PATCH', body: JSON.stringify(data) }),
     list: () => apiFetch('employees'),
+    assignments: (objective?:string) => apiFetch('employees?view=assignment'+
+      (objective ? '&objective_id='+encodeURIComponent(objective) : '')),
   },
   objectives: {
     create: (data: any) => apiFetch('objectives', { method: 'POST', body: JSON.stringify(data) }),

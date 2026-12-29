@@ -53,7 +53,7 @@ export default function GuardBookPage() {
       if (!candidateId && !user?.email) return;
 
       try {
-        const profile = await resolveOperatorProfileDirect(candidateId || 'guest', user?.email);
+        const profile = await resolveOperatorProfileDirect(candidateId || 'guest', user?.email, true);
         if (isMounted && profile) {
           if (profile.assignedObjective) {
             setResolvedObjective(profile.assignedObjective);

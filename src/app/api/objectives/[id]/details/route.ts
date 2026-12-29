@@ -37,12 +37,12 @@ export async function GET(
     }
 
     // Fetch all resources to index by id, credential, and DNI for 100% name match rate
-    const { data: resData } = await supabase.from('resources').select('id, name, avatar_url, credential_number, dni');
+    const { data: resData } = await supabase.from('resources').select('id, name, credential_number, dni');
     const resMap: Record<string, { name: string; avatar: string | null }> = {};
     (resData || []).forEach(r => {
-      if (r.id) resMap[r.id] = { name: r.name, avatar: r.avatar_url };
-      if (r.credential_number) resMap[r.credential_number] = { name: r.name, avatar: r.avatar_url };
-      if (r.dni) resMap[r.dni] = { name: r.name, avatar: r.avatar_url };
+      if (r.id) resMap[r.id] = { name: r.name, avatar: null };
+      if (r.credential_number) resMap[r.credential_number] = { name: r.name, avatar: null };
+      if (r.dni) resMap[r.dni] = { name: r.name, avatar: null };
     });
 
     // Fetch geofencing_incidents for these shifts to deduct abandonment time
@@ -152,7 +152,7 @@ export async function GET(
       guardBook
     }, {
       headers: {
-        'Cache-Control': 'public, s-maxage=5, stale-while-revalidate=30',
+        'Cache-Control': 'private, no-store',
       },
     });
   } catch (error: any) {

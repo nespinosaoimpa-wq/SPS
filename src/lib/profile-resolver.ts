@@ -26,10 +26,11 @@ const CACHE_KEY = 'sps_704_operator_profile_v3';
  */
 export async function resolveOperatorProfileDirect(
   userId: string,
-  userEmail?: string | null
+  userEmail?: string | null,
+  assignmentOnly=false
 ): Promise<OperatorProfile | null> {
   const cleanEmail = userEmail ? userEmail.toLowerCase().trim() : null;
-  const cacheKey = `sps_704_operator_profile_v4_${cleanEmail || userId || 'guest'}`;
+  const cacheKey = `sps_704_operator_profile_v4_${assignmentOnly ? "assignment_" : ""}${cleanEmail || userId || 'guest'}`;
 
   // 1. User-Specific Cache Retrieval (0ms UX)
   let cached: OperatorProfile | null = null;
@@ -56,6 +57,7 @@ export async function resolveOperatorProfileDirect(
         if (cleanEmail) params.append('email', cleanEmail);
 
         if (params.toString()) {
+          if (assignmentOnly) params.set('view','assignment');
           const apiRes = await fetch(`/api/resources/profile?${params.toString()}`);
           if (apiRes.ok) {
             const resData = await apiRes.json();
@@ -107,7 +109,7 @@ export async function resolveOperatorProfileDirect(
     if (orConditions.length > 0) {
       const { data: resources } = await supabase
         .from('resources')
-        .select('id, name, email, avatar_url, status, current_objective_id, assigned_to')
+        .select(assignmentOnly ? 'id,name,email,status,current_objective_id,assigned_to' : 'id, name, email, avatar_url, status, current_objective_id, assigned_to')
         .or(orConditions.join(','))
         .limit(1);
 
@@ -122,7 +124,7 @@ export async function resolveOperatorProfileDirect(
       if (namePart && namePart.length >= 3) {
         const { data: fuzzyRes } = await supabase
           .from('resources')
-          .select('id, name, email, avatar_url, status, current_objective_id, assigned_to')
+          .select(assignmentOnly ? 'id,name,email,status,current_objective_id,assigned_to' : 'id, name, email, avatar_url, status, current_objective_id, assigned_to')
           .or(`name.ilike.%${namePart}%,email.ilike.%${namePart}%`)
           .limit(1);
         if (fuzzyRes && fuzzyRes.length > 0) resource = fuzzyRes[0];
@@ -213,7 +215,7 @@ export async function resolveOperatorProfileDirect(
       resource_id: resource.id,
       name: resource.name,
       email: resource.email,
-      avatar_url: resource.avatar_url,
+      avatar_url: assignmentOnly ? null : resource.avatar_url,
       status: resource.status,
       assignedObjective
     };

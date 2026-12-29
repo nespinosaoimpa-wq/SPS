@@ -6,6 +6,7 @@ export const dynamic = 'force-dynamic';
 export async function GET(request: Request) {
   try {
     const { searchParams } = new URL(request.url);
+    const assignment = searchParams.get('view')==='assignment';
     const userId = searchParams.get('id');
     const email = searchParams.get('email');
 
@@ -15,15 +16,16 @@ export async function GET(request: Request) {
 
     const supabase = createServiceClient();
 
+    const lookup = () => assignment
+      ? supabase.from('resources').select('id,name,email,status,current_objective_id,assigned_to')
+      : supabase.from('resources').select('*');
     let resource: any = null;
     let debug: any = { userId, email };
 
     // 🔒 STRICT SECURITY MATCH 1: Exact Email Match in legajos registered by Gerencia
     if (email) {
       const cleanEmail = email.toLowerCase().trim();
-      const { data: resourcesByEmail } = await supabase
-        .from('resources')
-        .select('*')
+      const { data: resourcesByEmail } = await lookup()
         .ilike('email', cleanEmail)
         .neq('status', 'baja')
         .limit(1);
@@ -34,7 +36,7 @@ export async function GET(request: Request) {
         debug.foundBy = 'strict_email_match';
 
         // Bind assigned_to UUID if not linked yet
-        if (userId && userId !== 'recurso_demo' && !byEmail.assigned_to) {
+        if (!assignment && userId && userId !== 'recurso_demo' && !byEmail.assigned_to) {
           await supabase
             .from('resources')
             .update({ assigned_to: userId })
@@ -49,9 +51,7 @@ export async function GET(request: Request) {
     if (!resource && userId && userId !== 'recurso_demo') {
       const isUUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(userId);
       if (isUUID) {
-        const { data: primaryList } = await supabase
-          .from('resources')
-          .select('*')
+        const { data: primaryList } = await lookup()
           .or(`id.eq.${userId},assigned_to.eq.${userId}`)
           .neq('status', 'baja')
           .limit(1);
@@ -166,7 +166,7 @@ export async function GET(request: Request) {
     }
 
     // Self-heal current_objective_id ONLY if objective was found for this VERIFIED resource
-    if (finalObjective && finalObjective.id && resource.current_objective_id !== finalObjective.id) {
+    if (!assignment && finalObjective && finalObjective.id && resource.current_objective_id !== finalObjective.id) {
       await supabase
         .from('resources')
         .update({ current_objective_id: finalObjective.id })
@@ -174,11 +174,19 @@ export async function GET(request: Request) {
       resource.current_objective_id = finalObjective.id;
     }
 
+    if (assignment) {
+      const o=finalObjective;
+      return NextResponse.json({
+        id:resource.id,name:resource.name,email:resource.email,status:resource.status,
+        objectives:o ? {id:o.id,name:o.name,address:o.address,latitude:o.latitude,longitude:o.longitude,
+          geofence_radius:o.geofence_radius,geofence_radius_meters:o.geofence_radius_meters} : null
+      },{headers:{'Cache-Control':'private, no-store'}});
+    }
     resource.objectives = finalObjective || null;
 
     return NextResponse.json({ ...resource, debug }, {
       headers: {
-        'Cache-Control': 'private, s-maxage=10, stale-while-revalidate=60',
+        'Cache-Control': 'private, no-store',
       },
     });
   } catch (error: any) {
