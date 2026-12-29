@@ -71,7 +71,7 @@ export default function LoginPage() {
       });
 
       if (result.user) {
-        await restoreLogin(supabase.auth, result.user, result.session);
+        if(!await restoreLogin(supabase.auth, result.user, result.session)) throw Error('Ingresá con tu cuenta personal.');
         // Clear previous operator shift keys from shared company device
         localStorage.removeItem('704_active_shift');
         localStorage.removeItem('704_current_shift');
@@ -194,7 +194,7 @@ export default function LoginPage() {
 
               <div className="space-y-2">
                 <label className="text-[11px] uppercase tracking-widest text-gray-400 font-bold ml-1">
-                  Código de Acceso
+                  Contraseña personal
                 </label>
                 <div className="relative">
                   <Input

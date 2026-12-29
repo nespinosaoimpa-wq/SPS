@@ -33,6 +33,8 @@ export default function GuardiaDashboard() {
   const [gpsSource, setGpsSource] = useState<'Satellite' | 'WiFi/Cell' | 'Searching'>('Searching');
   const [scheduledShift, setScheduledShift] = useState<any>(null);
   
+  const activeRef=React.useRef(isShiftActive);
+  useEffect(()=>{activeRef.current=isShiftActive},[isShiftActive]);
   const OPERATOR_ID = user?.id || 'recurso_demo';
 
   const handleShare = async () => {
@@ -60,34 +62,50 @@ export default function GuardiaDashboard() {
   };
 
   useEffect(() => {
+    let disposed=false;
+    let request=0;
+    let knownResource:string|undefined;
     const fetchObjective = async () => {
-      setLoading(true);
+      const version=++request;
       try {
-        const profile = await resolveOperatorProfileDirect(OPERATOR_ID, user?.email, true);
-        if (profile) {
-          setAssignedObjective(profile.assignedObjective);
-
-          // Fetch scheduled or active shifts for this operator
-          const { data: programmed } = await supabase
-            .from('guard_shifts')
-            .select('*, objectives(*)')
-            .or(`operator_id.eq.${profile.resource_id},operator_id.eq.${OPERATOR_ID}`)
-            .in('status', ['programado', 'activo', 'active'])
-            .order('checkin_time', { ascending: false })
-            .limit(1)
-            .maybeSingle();
-          
-          if (programmed) setScheduledShift(programmed);
+        const profile=await resolveOperatorProfileDirect(OPERATOR_ID,user?.email,true);
+        if(disposed || version!==request) return;
+        setLinkageError(profile?null:'Ingresá con tu cuenta personal. Si el problema sigue, pedí que revisen tu legajo.');
+        knownResource=profile?.resource_id;
+        const site=profile?.assignedObjective || null;
+        setAssignedObjective(site);
+        setScheduledShift(profile?.scheduledShift?{...profile.scheduledShift,objectives:site}:null);
+        const active=profile?.activeShift;
+        if(!activeRef.current && site && active && site.id===active.objective_id){
+          const time=new Date(active.checkin_time);
+          startShift({time,startTime:time,
+            location:{lat:active.checkin_latitude,lng:active.checkin_longitude},
+            operator_id:active.operator_id,objective_id:site.id,
+            objectiveLocation:{lat:site.latitude,lng:site.longitude},
+            geofenceRadius:site.geofence_radius,objective_name:site.name
+          },active.id);
         }
-      } catch (e) {
-        console.error(e);
+      } catch {
+        if(!disposed && version===request) setLinkageError('No se pudo actualizar la asignación. Revisá la conexión y volvé a intentar.');
       } finally {
-        setLoading(false);
+        if(!disposed && version===request) setLoading(false);
       }
     };
-    fetchObjective();
+    setAssignedObjective(null);
+    setScheduledShift(null);
+    const reconnect=()=>{if(!disposed) void fetchObjective()};
+    window.addEventListener('online',reconnect);
+    void fetchObjective();
 
-    // REAL-TIME: Subscribe to resources, guard_shifts, and shift_requirements for instant sync
+    // Agrupar cambios del mismo operador sin refrescar por toda la dotación.
+    const update=(payload:any)=>{
+      const row=payload.new || {};
+      const old=payload.old || {};
+      const ids=[OPERATOR_ID,knownResource].filter(Boolean);
+      if(payload.eventType==='DELETE' || [row,old].some(r=>
+        [r.id,r.operator_id,r.resource_id,r.assigned_to].some(value=>ids.includes(value))
+      )) void fetchObjective();
+    };
     const resTopic = `resource-op-${OPERATOR_ID}`;
     const existingResChannel = supabase.getChannels().find(c => c.topic === `realtime:${resTopic}`);
     if (existingResChannel) {
@@ -96,15 +114,8 @@ export default function GuardiaDashboard() {
 
     const channelRes = supabase
       .channel(resTopic)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'resources' }, () => {
-        fetchObjective();
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'guard_shifts' }, () => {
-        fetchObjective();
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'shift_requirements' }, () => {
-        fetchObjective();
-      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'resources' }, update)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'guard_shifts' }, update)
       .subscribe();
 
     // Timer removed — ElapsedTimer component handles its own interval
@@ -123,81 +134,12 @@ export default function GuardiaDashboard() {
     }
 
     return () => {
+      disposed=true;
+      window.removeEventListener('online',reconnect);
       supabase.removeChannel(channelRes);
       if (watchId !== null) navigator.geolocation.clearWatch(watchId);
     };
   }, [OPERATOR_ID, user?.email]);
-
-  // Check DB for active shifts (only when no shift is active in memory)
-  useEffect(() => {
-    const checkActiveShift = async () => {
-      if (!user || isShiftActive) return;
-
-      try {
-        const candidateIds = new Set<string>();
-        if (user.id) candidateIds.add(String(user.id));
-        if (user.email) candidateIds.add(String(user.email).toLowerCase());
-
-        const { data: resData } = await supabase
-          .from('resources')
-          .select('id, user_id, profile_id, assigned_to, email')
-          .or(`id.eq.${user.id},assigned_to.eq.${user.id},user_id.eq.${user.id},profile_id.eq.${user.id}`);
-
-        if (resData && resData.length > 0) {
-          resData.forEach((r: any) => {
-            if (r.id) candidateIds.add(String(r.id));
-            if (r.user_id) candidateIds.add(String(r.user_id));
-            if (r.profile_id) candidateIds.add(String(r.profile_id));
-            if (r.assigned_to) candidateIds.add(String(r.assigned_to));
-            if (r.email) candidateIds.add(String(r.email).toLowerCase());
-          });
-        }
-
-        if (user.email) {
-          const { data: resByEmail } = await supabase
-            .from('resources')
-            .select('id, user_id, profile_id, assigned_to')
-            .eq('email', user.email);
-          if (resByEmail) {
-            resByEmail.forEach((r: any) => {
-              if (r.id) candidateIds.add(String(r.id));
-            });
-          }
-        }
-
-        const { data: activeShifts, error } = await supabase
-          .from('guard_shifts')
-          .select('*, objectives:objective_id(latitude, longitude, geofence_radius, name)')
-          .in('status', ['activo', 'active'])
-          .order('created_at', { ascending: false });
-
-        const activeShift = (activeShifts || []).find((s: any) => 
-          Array.from(candidateIds).some(cid => cid === String(s.operator_id) || cid.toLowerCase() === String(s.operator_id).toLowerCase())
-        );
-
-        if (activeShift && !error) {
-          const realStartTime = activeShift.checkin_time ? new Date(activeShift.checkin_time) : new Date();
-          const objLoc = activeShift.objectives?.latitude && activeShift.objectives?.longitude
-            ? { lat: Number(activeShift.objectives.latitude), lng: Number(activeShift.objectives.longitude) }
-            : undefined;
-
-          startShift({
-            time: realStartTime,
-            startTime: realStartTime,
-            location: { lat: activeShift.checkin_latitude, lng: activeShift.checkin_longitude },
-            operator_id: activeShift.operator_id,
-            objective_id: activeShift.objective_id,
-            objectiveLocation: objLoc,
-            geofenceRadius: activeShift.objectives?.geofence_radius || 100,
-            objective_name: activeShift.objectives?.name
-          }, activeShift.id);
-        }
-      } catch (e) {
-        console.error('Error checking active shift:', e);
-      }
-    };
-    checkActiveShift();
-  }, [user, isShiftActive]);
 
   // getElapsedTime() removed — replaced by <ElapsedTimer /> component
 
@@ -287,14 +229,14 @@ export default function GuardiaDashboard() {
               <AlertCircle size={24} />
             </div>
             <div>
-              <p className="text-xs font-black uppercase tracking-widest text-red-500">Cuenta No Vinculada</p>
+              <p className="text-xs font-black uppercase tracking-widest text-red-500">Asignación sin confirmar</p>
               <p className="text-sm font-medium text-red-400 mt-1">{linkageError}</p>
             </div>
           </motion.div>
         )}
 
         {/* GPS Quality Auditor (Premium Widget) */}
-        {isShiftActive && !linkageError && (() => {
+        {isShiftActive && (() => {
           const category = gpsAccuracy 
             ? (() => {
                 if (gpsAccuracy <= 10) return { label: 'EXCELENTE', color: 'text-green-500', bgColor: 'bg-green-500/10', borderColor: 'border-green-500/20' };

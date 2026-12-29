@@ -1,196 +1,53 @@
-import { createServiceClient } from '@/lib/supabase-server';
-import { NextResponse } from 'next/server';
+import {accountClient,linkedAccount} from '@/lib/operator-account';
 
-export const dynamic = 'force-dynamic';
+export const dynamic='force-dynamic';
+const reply=(body:unknown,status:number)=>Response.json(body,{status,headers:{'Cache-Control':'private, no-store'}});
+const denied=()=>reply({error:'No se pudo confirmar el legajo con esta cuenta.'},403);
 
-export async function GET(request: Request) {
+export async function GET(request:Request){
+  const token=request.headers.get('authorization')?.match(/^Bearer (\S+)$/i)?.[1];
+  if(!token) return denied();
+  const assignment=new URL(request.url).searchParams.get('view')==='assignment';
   try {
-    const { searchParams } = new URL(request.url);
-    const assignment = searchParams.get('view')==='assignment';
-    const userId = searchParams.get('id');
-    const email = searchParams.get('email');
-
-    if (!userId && !email) {
-      return NextResponse.json({ error: 'User ID or Email is required' }, { status: 400 });
+    const db=accountClient(token);
+    const {data:{user},error}=await db.auth.getUser(token);
+    if(error||!user) return denied();
+    const person=await linkedAccount(db,user,!assignment);
+    if(!person) return denied();
+    const ids=[person.id,user.id];
+    const findShifts=(statuses:string[])=>db.from('guard_shifts')
+      .select('id,resource_id,operator_id,objective_id,checkin_time,checkout_time,checkin_latitude,checkin_longitude,status')
+      .in('operator_id',ids).in('status',statuses).is('checkout_time',null);
+    const open=findShifts(['activo','active']);
+    if(person.current_shift_id) open.eq('id',person.current_shift_id);
+    const {data:active,error:shiftError}=await open.limit(2);
+    if(shiftError) throw Error();
+    const belongs=(s:any)=>s && ids.includes(s.operator_id) &&
+      (!s.resource_id || ids.includes(s.resource_id)) &&
+      (!person.current_objective_id || person.current_objective_id===s.objective_id);
+    const selected=active?.length===1?active[0]:null;
+    const shift=selected && belongs(selected) && selected.checkin_time &&
+      Number.isFinite(Date.parse(selected.checkin_time))?selected:null;
+    let scheduled:any=null;
+    if(!active?.length && !person.current_shift_id){
+      const planned=await findShifts(['programado']).limit(2);
+      if(planned.error) throw Error();
+      if(planned.data?.length===1 && belongs(planned.data[0])) scheduled=planned.data[0];
     }
-
-    const supabase = createServiceClient();
-
-    const lookup = () => assignment
-      ? supabase.from('resources').select('id,name,email,status,current_objective_id,assigned_to')
-      : supabase.from('resources').select('*');
-    let resource: any = null;
-    let debug: any = { userId, email };
-
-    // 🔒 STRICT SECURITY MATCH 1: Exact Email Match in legajos registered by Gerencia
-    if (email) {
-      const cleanEmail = email.toLowerCase().trim();
-      const { data: resourcesByEmail } = await lookup()
-        .ilike('email', cleanEmail)
-        .neq('status', 'baja')
-        .limit(1);
-      
-      const byEmail = resourcesByEmail?.[0];
-      if (byEmail) {
-        resource = byEmail;
-        debug.foundBy = 'strict_email_match';
-
-        // Bind assigned_to UUID if not linked yet
-        if (!assignment && userId && userId !== 'recurso_demo' && !byEmail.assigned_to) {
-          await supabase
-            .from('resources')
-            .update({ assigned_to: userId })
-            .eq('id', byEmail.id);
-          resource.assigned_to = userId;
-          debug.action = 'linked_assigned_to_uuid';
-        }
-      }
+    const siteId=person.current_objective_id || shift?.objective_id || scheduled?.objective_id;
+    let objectives:{id:string;name:string;address:string|null;latitude:number;longitude:number;geofence_radius_meters:number|null}|null=null;
+    if(siteId){
+      const site=await db.from('objectives')
+        .select('id,name,address,latitude,longitude,geofence_radius_meters')
+        .eq('id',siteId).maybeSingle();
+      if(site.error) throw Error();
+      objectives=site.data;
     }
-
-    // 🔒 STRICT SECURITY MATCH 2: Exact Auth UUID Match (Already authenticated & linked by Gerencia)
-    if (!resource && userId && userId !== 'recurso_demo') {
-      const isUUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(userId);
-      if (isUUID) {
-        const { data: primaryList } = await lookup()
-          .or(`id.eq.${userId},assigned_to.eq.${userId}`)
-          .neq('status', 'baja')
-          .limit(1);
-
-        const primary = primaryList?.[0];
-        if (primary) {
-          resource = primary;
-          debug.foundBy = 'strict_uuid_match';
-        }
-      }
-    }
-
-    // ⛔ IF NO STRICT MATCH FOUND: DENY ACCESS IMMEDIATELY
-    if (!resource) {
-      return NextResponse.json({ 
-        error: 'Resource not found or unauthorized', 
-        debug,
-        name: email ? email.split('@')[0] : 'Operador No Vinculado',
-        isRecovering: true,
-        message: 'Tu correo de inicio de sesión no coincide con ningún legajo autorizado en Gerencia. Solicita a Gerencia que ingrese este correo exacto en tu legajo.'
-      }, { status: 404 });
-    }
-
-    // ═══ SAFE & FAST OBJECTIVE RESOLUTION (MULTI-LAYER MATCHING) ═══
-    let finalObjective: any = null;
-
-    // 1. Direct current_objective_id from verified legajo
-    if (resource.current_objective_id) {
-      const { data: objective } = await supabase
-        .from('objectives')
-        .select('*')
-        .eq('id', resource.current_objective_id)
-        .maybeSingle();
-      
-      if (objective) {
-        finalObjective = objective;
-        debug.objectiveFoundBy = 'resource_current_id';
-      }
-    }
-
-    const resIds = [resource.id, resource.assigned_to, userId].filter(Boolean);
-
-    // 2. Active or Programmed Shift in guard_shifts
-    if (!finalObjective && resIds.length > 0) {
-      const orCondition = resIds.map(id => `operator_id.eq.${id},resource_id.eq.${id}`).join(',');
-      const { data: shiftRecords } = await supabase
-        .from('guard_shifts')
-        .select('objective_id, status, checkin_time, checkout_time')
-        .or(orCondition)
-        .in('status', ['activo', 'active', 'programado'])
-        .order('checkin_time', { ascending: false })
-        .limit(1);
-
-      const shiftRecord = shiftRecords?.[0];
-      if (shiftRecord?.objective_id) {
-        const { data: shiftObj } = await supabase
-          .from('objectives')
-          .select('*')
-          .eq('id', shiftRecord.objective_id)
-          .maybeSingle();
-        if (shiftObj) {
-          finalObjective = shiftObj;
-          debug.objectiveFoundBy = `guard_shifts_${shiftRecord.status}`;
-        }
-      }
-    }
-
-    // 3. Shift requirements assigned specifically to operator
-    if (!finalObjective && resIds.length > 0) {
-      const orReqCondition = resIds.map(id => `assigned_operator_id.eq.${id}`).join(',');
-      const { data: reqRecords } = await supabase
-        .from('shift_requirements')
-        .select('objective_id, status')
-        .or(orReqCondition)
-        .limit(1);
-
-      const reqRecord = reqRecords?.[0];
-      if (reqRecord?.objective_id) {
-        const { data: reqObj } = await supabase
-          .from('objectives')
-          .select('*')
-          .eq('id', reqRecord.objective_id)
-          .maybeSingle();
-        if (reqObj) {
-          finalObjective = reqObj;
-          debug.objectiveFoundBy = 'shift_requirements';
-        }
-      }
-    }
-
-    // 4. Objective resources permanent linkage
-    if (!finalObjective && resIds.length > 0) {
-      const orObjResCondition = resIds.map(id => `resource_id.eq.${id}`).join(',');
-      const { data: objResRecords } = await supabase
-        .from('objective_resources')
-        .select('objective_id')
-        .or(orObjResCondition)
-        .limit(1);
-
-      const objResRecord = objResRecords?.[0];
-      if (objResRecord?.objective_id) {
-        const { data: objResObj } = await supabase
-          .from('objectives')
-          .select('*')
-          .eq('id', objResRecord.objective_id)
-          .maybeSingle();
-        if (objResObj) {
-          finalObjective = objResObj;
-          debug.objectiveFoundBy = 'objective_resources';
-        }
-      }
-    }
-
-    // Self-heal current_objective_id ONLY if objective was found for this VERIFIED resource
-    if (!assignment && finalObjective && finalObjective.id && resource.current_objective_id !== finalObjective.id) {
-      await supabase
-        .from('resources')
-        .update({ current_objective_id: finalObjective.id })
-        .eq('id', resource.id);
-      resource.current_objective_id = finalObjective.id;
-    }
-
-    if (assignment) {
-      const o=finalObjective;
-      return NextResponse.json({
-        id:resource.id,name:resource.name,email:resource.email,status:resource.status,
-        objectives:o ? {id:o.id,name:o.name,address:o.address,latitude:o.latitude,longitude:o.longitude,
-          geofence_radius:o.geofence_radius,geofence_radius_meters:o.geofence_radius_meters} : null
-      },{headers:{'Cache-Control':'private, no-store'}});
-    }
-    resource.objectives = finalObjective || null;
-
-    return NextResponse.json({ ...resource, debug }, {
-      headers: {
-        'Cache-Control': 'private, no-store',
-      },
-    });
-  } catch (error: any) {
-    console.error('[PROFILE_API] Error:', error);
-    return NextResponse.json({ error: error.message || 'Internal Server Error' }, { status: 500 });
+    return reply({id:person.id,name:person.name,email:person.email,status:person.status,
+      ...(assignment?{}:{avatar_url:person.avatar_url}),objectives,
+      activeShift:shift && objectives?.id===shift.objective_id?shift:null,
+      scheduledShift:scheduled && objectives?.id===scheduled.objective_id?scheduled:null},200);
+  } catch {
+    return reply({error:'No se pudo consultar la asignación.'},503);
   }
 }

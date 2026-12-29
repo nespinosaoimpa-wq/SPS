@@ -271,26 +271,39 @@ export default function FichajePage() {
       setHasConsent(false);
     }
     
+    let disposed=false;
+    let request=0;
+    let knownResource:string|undefined;
     const fetchObjective = async () => {
-      setLoadingObjective(true);
+      const version=++request;
       try {
-        const profile = await resolveOperatorProfileDirect(OPERATOR_ID, user?.email);
-        if (profile) {
-          if (profile.avatar_url) setAvatarUrl(profile.avatar_url);
-          if (profile.assignedObjective) {
-            if (!profile.assignedObjective.latitude || !profile.assignedObjective.longitude) {
-              alert(`⚠️ ERROR DE ASIGNACIÓN: El objetivo "${profile.assignedObjective.name}" no tiene coordenadas configuradas. Contacte a soporte.`);
-            }
-            setAssignedObjective(profile.assignedObjective);
-          }
+        const profile=await resolveOperatorProfileDirect(OPERATOR_ID,user?.email,false);
+        if(disposed || version!==request) return;
+        knownResource=profile?.resource_id;
+        const site=profile?.assignedObjective || null;
+        setAssignedObjective(site);
+        setAvatarUrl(profile?.avatar_url||null);
+        const active=profile?.activeShift;
+        if(!isShiftActiveRef.current && site && active && site.id===active.objective_id){
+          const time=new Date(active.checkin_time);
+          startShift({time,startTime:time,
+            location:{lat:active.checkin_latitude,lng:active.checkin_longitude},
+            operator_id:active.operator_id,objective_id:site.id,
+            objectiveLocation:{lat:site.latitude,lng:site.longitude},
+            geofenceRadius:site.geofence_radius,objective_name:site.name
+          },active.id);
         }
-      } catch (e) {
-        console.error("Error fetching profile:", e);
+      } catch {
+        if(!disposed && version===request) console.warn('No se pudo actualizar la asignación.');
       } finally {
-        setLoadingObjective(false);
+        if(!disposed && version===request) setLoadingObjective(false);
       }
     };
-    fetchObjective();
+    setAssignedObjective(null);
+    setAvatarUrl(null);
+    const reconnect=()=>{if(!disposed) void fetchObjective()};
+    window.addEventListener('online',reconnect);
+    void fetchObjective();
 
     // ⚡ Realtime Objective Assignment Sync (<100ms)
     const channelName = `op-assignment-sync-704-${OPERATOR_ID}`;
@@ -306,13 +319,11 @@ export default function FichajePage() {
         schema: 'public',
         table: 'resources'
       }, async (payload: any) => {
-        const updated = payload.new;
-        if (updated && (updated.id === OPERATOR_ID || updated.assigned_to === user?.id)) {
-          const fresh = await resolveOperatorProfileDirect(OPERATOR_ID, user?.email);
-          if (fresh?.assignedObjective) {
-            setAssignedObjective(fresh.assignedObjective);
-            if ("vibrate" in navigator) navigator.vibrate([200, 100, 200, 100, 300]);
-          }
+        const updated = payload.new || {};
+        if (updated && (updated.id===OPERATOR_ID || updated.assigned_to===user?.id ||
+            (knownResource && (updated.id===knownResource || payload.old?.id===knownResource)))) {
+          await fetchObjective();
+          if (!disposed && "vibrate" in navigator) navigator.vibrate([200,100,200,100,300]);
         }
       })
       .subscribe();
@@ -360,59 +371,10 @@ export default function FichajePage() {
 
     return () => {
       if (watchId !== null) navigator.geolocation.clearWatch(watchId);
+      disposed=true;
+      window.removeEventListener('online',reconnect);
       if (assignmentChannel) supabase.removeChannel(assignmentChannel);
     };
-  }, [user]);
-
-  useEffect(() => {
-    const checkActiveShift = async () => {
-      if (!user) return;
-      try {
-        const candidateIds = new Set<string>();
-        if (user.id) candidateIds.add(String(user.id));
-        if (user.email) candidateIds.add(String(user.email).toLowerCase());
-
-        const { data: resData } = await supabase
-          .from('resources')
-          .select('id, user_id, profile_id, assigned_to, email')
-          .or(`id.eq.${user.id},assigned_to.eq.${user.id},user_id.eq.${user.id},profile_id.eq.${user.id}${user.email ? `,email.eq.${user.email}` : ''}`);
-
-        if (resData && resData.length > 0) {
-          resData.forEach((r: any) => {
-            if (r.id) candidateIds.add(String(r.id));
-            if (r.user_id) candidateIds.add(String(r.user_id));
-            if (r.profile_id) candidateIds.add(String(r.profile_id));
-            if (r.assigned_to) candidateIds.add(String(r.assigned_to));
-            if (r.email) candidateIds.add(String(r.email).toLowerCase());
-          });
-        }
-
-        const { data: activeShifts, error } = await supabase
-          .from('guard_shifts')
-          .select('*')
-          .in('status', ['activo', 'active'])
-          .order('created_at', { ascending: false });
-
-        const activeShift = (activeShifts || []).find((s: any) => 
-          Array.from(candidateIds).some(cid => cid === String(s.operator_id) || cid.toLowerCase() === String(s.operator_id).toLowerCase())
-        );
-
-        if (activeShift && !error) {
-          const realStartTime = activeShift.checkin_time ? new Date(activeShift.checkin_time) : new Date();
-          startShift({
-            time: realStartTime,
-            startTime: realStartTime,
-            location: { lat: activeShift.checkin_latitude, lng: activeShift.checkin_longitude },
-            operator_id: activeShift.operator_id,
-            objective_id: activeShift.objective_id
-          }, activeShift.id);
-        }
-      } catch (e) {
-        console.error("Error checking active shift:", e);
-      }
-    };
-
-    checkActiveShift();
   }, [user]);
 
   // Passive location sync for UI
