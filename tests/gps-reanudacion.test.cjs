@@ -83,3 +83,39 @@ test('libera el bloqueo de pantalla si se concede después del cierre',async()=>
   const f=setup();let grant,released=false;f.nav.wakeLock={request:()=>new Promise(r=>grant=r)};
   await f.tr.start();await f.tr.stop();grant({release:async()=>{released=true}});await tick();assert.ok(released);
 });
+
+test('la cola de red lenta no impide recuperar el GPS ni duplica envíos',async()=>{
+  const f=setup();let release,calls=0;
+  f.rows.set(1,{id:1,status:'pending',operator_id:'operator',shift_id:'shift-001'});
+  f.tr.transmitToServer=()=>{calls++;return new Promise(resolve=>{release=resolve})};
+  f.nav.onLine=true;
+  await f.tr.start();await tick();
+  const old=f.watch();
+  assert.equal(calls,1);
+  assert.equal(f.timers.size,1);
+  f.advance(91000);
+  const [id,run]=[...f.timers.entries()][0];f.timers.delete(id);run();
+  assert.notEqual(f.watch(),old);
+  f.win.dispatchEvent(new Event('online'));await tick();
+  assert.equal(calls,1);assert.equal(f.watches.size,1);
+  await f.tr.stop();release('received');await tick();
+  assert.equal(f.timers.size,0);assert.deepEqual(f.confirmed,[]);
+});
+test('al volver no se acepta una posición de antes de reactivar el GPS',async()=>{
+  const f=setup();await f.tr.start();f.visibility('hidden');
+  f.advance(18000);f.visibility('visible');
+  f.watch().ok(f.fix(14000,-31.01));
+  assert.equal(f.updates.length,0);assert.equal(f.tr.isCurrentlyOutside,false);
+  f.watch().ok(f.fix());await tick();
+  assert.equal(f.updates.length,1);assert.equal(f.rows.size,1);
+  await f.tr.stop();
+});
+test('eventos sucesivos de reconexión no reenvían el mismo punto',async()=>{
+  const f=setup();await f.tr.start();f.watch().ok(f.fix());await tick();
+  let calls=0;f.tr.transmitToServer=async()=>{calls++;await tick();return 'ack'};
+  f.nav.onLine=true;
+  for(let i=0;i<5;i++)f.win.dispatchEvent(new Event('online'));
+  await tick();await tick();await f.tr.syncPendingPoints();
+  assert.equal(calls,1);assert.deepEqual(f.confirmed,[f.updates[0].timestamp]);
+  await f.tr.stop();
+});

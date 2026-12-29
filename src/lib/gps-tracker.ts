@@ -238,7 +238,10 @@ export class GPSTracker {
     }
     try{
       this.watchId=navigator.geolocation.watchPosition(
-        p=>{if(current())this.handlePosition(p)},
+        p=>{
+          // Una lectura anterior a esta sesión no acredita la ubicación al volver.
+          if(current() && p.timestamp >= this.lastWatch) this.handlePosition(p);
+        },
         err=>{
           if(!current())return;
           this.interruptWarning();
@@ -641,14 +644,15 @@ export class GPSTracker {
   }
 
   private startSyncLoop() {
-    const loop = async () => {
+    const loop = () => {
       if (!this.isRunning) return;
       if(this.visible()&&!this.denied&&Date.now()-Math.max(this.lastWatch,this.lastFix)>90000){
         this.interruptWarning();
         this.openWatch();
       }
       if (navigator.onLine && !this.isSyncing) {
-        await this.syncPendingPoints();
+        // La cola se protege con isSyncing. El control del GPS no debe esperar a la red.
+        void this.syncPendingPoints();
       }
       if(this.isRunning)this.syncTimer=setTimeout(loop,15000);
     };
