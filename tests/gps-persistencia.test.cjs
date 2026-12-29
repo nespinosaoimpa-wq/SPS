@@ -82,7 +82,7 @@ test('lectura tardía no mueve el mapa',async()=>{
 test('la cola móvil solo marca enviado tras comprobante del turno y hora',async()=>{
  const row={...point,id:1,status:'pending',shift_id:id,operator_id:operator};
  const db={gps_points:{get:async()=>row,update:async(_,patch)=>Object.assign(row,patch)}};
- const {GPSTracker}=compile('src/lib/gps-tracker.ts',{'./db':{db}});
+ const {GPSTracker}=compile('src/lib/gps-tracker.ts',{'./geofence-reading':compile('src/lib/geofence-reading.ts',{}),'./db':{db}});
  const tracker=new GPSTracker(id,operator,()=>{},()=>{});tracker.isRunning=true;
  const orig=global.fetch;
  try{
