@@ -10,6 +10,7 @@ import {
 import { Card } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
 import Link from 'next/link';
+import { deliver, type Entry } from '@/lib/book-delivery';
 import { sameAccount } from '@/lib/book-session';
 import { useShift } from '@/components/providers/ShiftProvider';
 import { useAuth } from '@/components/providers/AuthProvider';
@@ -110,6 +111,14 @@ function BookView() {
   const [submitting,   setSubmitting]   = useState(false);
   const [submitError,  setSubmitError]  = useState<string | null>(null);
 
+  const inFlight=React.useRef(false);
+  const [pending,setPending]=useState<Entry|null>(null);
+  const mounted=React.useRef(false);
+  useEffect(()=>{
+    mounted.current=true;
+    return ()=>{mounted.current=false};
+  },[]);
+
   // ── Fetch Entries ────────────────────────────────────────────────────────
   const {rows:filtered,refresh,canPublish,loading,status,pager,hasMore}=useBook({
     objective:objectiveId,from:filterDate,to:filterDate,
@@ -118,32 +127,50 @@ function BookView() {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!canPublish || !newContent.trim() || !objectiveId) return;
+    if (inFlight.current || !canPublish || !newContent.trim() || !objectiveId) return;
+    inFlight.current=true;
+    let attempt=pending;
 
     setSubmitting(true);
     setSubmitError(null);
 
     try {
       const {data:{session}} = await supabase.auth.getSession();
-      if (!sameAccount(session?.user,user)) throw Error('La cuenta cambió. Revisá el turno antes de guardar.');
+      if (!mounted.current) return;
       const opId = resourceId || user?.id;
-      const { error: dbErr } = await supabase.from('guard_book_entries').insert({
-        objective_id: objectiveId,
-        resource_id: opId,
-        operator_id: opId,
-        entry_type: newType,
-        content: newContent.trim(),
-        urgency: newType === 'emergencia' ? 'critica' : newType === 'incidente' ? 'alta' : 'normal',
-        created_at: new Date().toISOString()
-      });
-
-      if (dbErr) throw dbErr;
-
+      if (!sameAccount(session?.user,user) || !opId) {
+        setSubmitError('Revisá la cuenta y el turno antes de guardar.');
+        return;
+      }
+      if (pending && (pending.operator_id!==opId ||
+          pending.objective_id!==objectiveId)) {
+        setSubmitError('Cambió la asignación. Verificá el envío anterior con supervisión.');
+        return;
+      }
+      const entry=pending ?? {
+        id:crypto.randomUUID(), created_at:new Date().toISOString(),
+        objective_id:objectiveId, resource_id:opId, operator_id:opId,
+        entry_type:newType, content:newContent.trim(),
+        urgency:newType==='emergencia'?'critica':newType==='incidente'?'alta':'normal'
+      };
+      attempt=entry;
+      setPending(entry);
+      await deliver(entry,
+        async row=>supabase.from('guard_book_entries').insert(row),
+        async row=>supabase.from('guard_book_entries')
+          .select('id,created_at,objective_id,resource_id,operator_id,entry_type,content,urgency')
+          .eq('id',row.id).eq('objective_id',row.objective_id)
+          .eq('operator_id',row.operator_id).maybeSingle()
+      );
+      setPending(null);
       setNewContent('');
       // El canal confirma el alta sin volver a descargar el historial.
-    } catch (err: any) {
-      setSubmitError(err.message || 'Error al guardar la novedad');
+    } catch {
+      setSubmitError(attempt
+        ? 'Envío sin confirmar. Reintentá en esta pantalla antes de salir o cambiar de turno.'
+        : 'No se pudo iniciar el envío. Revisá la sesión y la conexión.');
     } finally {
+      inFlight.current=false;
       setSubmitting(false);
     }
   };
@@ -215,6 +242,7 @@ function BookView() {
                   <button
                     key={t.id}
                     type="button"
+                    disabled={submitting || !!pending}
                     onClick={() => setNewType(t.id)}
                     className={cn(
                       'px-3 py-1 rounded-xl text-[10px] font-black uppercase tracking-wider transition-all flex items-center gap-1 border',
@@ -231,6 +259,7 @@ function BookView() {
             </div>
 
             <textarea
+              readOnly={submitting || !!pending}
               disabled={!canPublish && !newContent}
               value={newContent}
               onChange={(e) => setNewContent(e.target.value)}
@@ -245,7 +274,16 @@ function BookView() {
             />
 
             {submitError && (
-              <p className="text-xs text-red-500 font-bold">{submitError}</p>
+              <div role="alert" className="text-xs text-red-500 font-bold">
+                {submitError}
+                {pending && <button type="button" className="block mt-2 underline"
+                  onClick={()=>{
+                    if(!window.confirm('La novedad podría estar guardada. Revisá el libro antes de volver a escribirla. ¿Cerrar este borrador sin reenviarlo?')) return;
+                    setPending(null);
+                    setSubmitError(null);
+                    setNewContent('');
+                  }}>Cerrar este borrador</button>}
+              </div>
             )}
 
             <div className="flex justify-end">
@@ -255,7 +293,7 @@ function BookView() {
                 className="h-11 px-6 rounded-2xl font-black text-xs uppercase tracking-widest bg-primary text-black hover:bg-primary/90 flex items-center gap-2 shadow-lg disabled:opacity-40"
               >
                 {submitting ? <Loader2 size={16} className="animate-spin" /> : <Send size={16} />}
-                <span>Enviar Novedad</span>
+                <span>{submitting?'Enviando…':pending?'Reintentar envío':'Enviar Novedad'}</span>
               </Button>
             </div>
           </form>
