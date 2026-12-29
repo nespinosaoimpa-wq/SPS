@@ -80,3 +80,17 @@ test('paginación estable con marcas simultáneas en los dos orígenes',()=>{
   assert.equal(next.id,id(1));
   assert.equal(feed.combine(page,[rows[0]]).length,32);
 });
+
+test('El correo solo no habilita la lectura ni la exportación',async()=>{
+  for(const role of ['Gerente','vigilador']){
+    const f=role==='Gerente'?{report:true}:{objective:site.id};
+    for(const patch of [{assigned_to:null},{assigned_to:id(98)},{email:'otro@example.invalid'}]){
+      const read=fixture(role,'active',data,undefined,patch);
+      assert.equal((await read(f)).code,403);
+    }
+    for(const extra of [{duplicate:true},{unconfirmed:true}]){
+      const read=fixture(role,'active',data,{id:person.id,email:'test@example.invalid',token:'valid',...extra});
+      assert.equal((await read(f)).code,403);
+    }
+  }
+});

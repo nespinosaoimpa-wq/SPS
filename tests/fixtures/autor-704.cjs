@@ -35,6 +35,7 @@ function writer(overrides={}){
     }
   };
   const {POST}=compile('src/app/api/guard-book/submit/route.ts',{
+    '@/lib/book-identity':compile('src/lib/book-identity.ts'),
     '@/lib/book-delivery':compile('src/lib/book-delivery.ts'),'@/lib/book-feed':feed,
     '@supabase/supabase-js':{createClient:(url,key,opts)=>{
       assert.equal(url,'https://test.invalid');assert.equal(key,'fixture');

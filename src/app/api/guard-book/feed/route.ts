@@ -1,3 +1,4 @@
+import {matchesBookAccount} from '@/lib/book-identity';
 import { createServiceClient } from '@/lib/supabase-server';
 import { books, Read, Source, uuid, validRead, windowRows } from '@/lib/book-feed';
 
@@ -43,10 +44,10 @@ export async function POST(req:Request) {
   try {
     const db=createServiceClient();
     const {data:{user},error}=await db.auth.getUser(token);
-    if (error || !user?.email_confirmed_at || !user.email) return deny();
-    const actor=await db.from('resources').select('id,role,status,current_objective_id')
-      .eq('email',user.email.toLowerCase()).maybeSingle();
-    if (actor.error || !actor.data || !['active','activo','disponible'].includes(actor.data.status)) return deny();
+    if (error || !user?.id || !user.email_confirmed_at || !user.email) return deny();
+    const actor=await db.from('resources').select('id,assigned_to,email,role,status,current_objective_id')
+      .eq('assigned_to',user.id).maybeSingle();
+    if (actor.error || !actor.data || !uuid(actor.data.id) || !matchesBookAccount(user,actor.data)) return deny();
     const manager=actor.data.role?.toLowerCase()==='gerente';
     if (!manager && (f.catalog || f.report || !f.objective || f.objective!==actor.data.current_objective_id)) return deny();
     if (f.catalog) {

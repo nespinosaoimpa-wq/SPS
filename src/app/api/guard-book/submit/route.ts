@@ -1,3 +1,4 @@
+import {matchesBookAccount} from '@/lib/book-identity';
 import {createClient} from '@supabase/supabase-js';
 import {deliver} from '@/lib/book-delivery';
 import {uuid} from '@/lib/book-feed';
@@ -33,9 +34,7 @@ export async function POST(req:Request){
     const {data:actor,error:lookup}=await db.from('resources')
       .select('id,assigned_to,email,status,current_objective_id')
       .eq('assigned_to',user.id).maybeSingle();
-    if(lookup || !actor || !uuid(actor.id) || actor.assigned_to!==user.id ||
-       actor.email?.trim().toLowerCase()!==user.email.trim().toLowerCase() ||
-       !['active','activo','disponible'].includes(actor.status) ||
+    if(lookup || !actor || !uuid(actor.id) || !matchesBookAccount(user,actor) ||
        actor.current_objective_id!==draft.objective_id) return denied();
 
     const entry={

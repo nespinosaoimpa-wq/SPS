@@ -17,12 +17,13 @@ const site={id:id(900),name:'Prueba',address:'Acceso'};
 const bytes=o=>Buffer.byteLength(JSON.stringify(o));
 const next={'next/server':{NextResponse:{json:(body,opts)=>({body,...opts})}}};
 const feed=compile('src/lib/book-feed.ts');
-function fixture(role='Gerente',status='active',records=data,identity={email:'test@example.invalid',token:'valid',id:person.id}) {
-  const actor={...person,id:identity.id,email:identity.email,role,status,current_objective_id:site.id};
-  const tables={resources:[actor],objectives:[site],guard_book_entries:records.map((r,i)=>({
+function fixture(role='Gerente',status='active',records=data,identity={email:'test@example.invalid',token:'valid',id:person.id},overrides={}) {
+  const authId=identity.authId || id(7);
+  const actor={...person,assigned_to:authId,id:identity.id,email:identity.email,role,status,current_objective_id:site.id,...overrides};
+  const tables={resources:identity.duplicate?[actor,{...actor,id:id(52)}]:[actor],objectives:[site],guard_book_entries:records.map((r,i)=>({
     ...r,image_url:i===0?'https://example.invalid/picture':null,audio_url:i===0?'https://example.invalid/audio':null
   })),incidents:[{...data[0],id:id(700),entry_type:'incidente'}]};
-  const db={auth:{getUser:async token=>({data:{user:token===identity.token?{email:actor.email,email_confirmed_at:'ok'}:null}})},
+  const db={auth:{getUser:async token=>({data:{user:token===identity.token?{id:authId,email:identity.email,email_confirmed_at:identity.unconfirmed?null:'ok'}:null}})},
     from(name){
       let rows=tables[name].slice(),fields=[],one=false;
       const q={
@@ -39,11 +40,12 @@ function fixture(role='Gerente',status='active',records=data,identity={email:'te
         maybeSingle(){one=true;return q},
         then(done){
           const result=rows.slice(0,q.max).map(r=>Object.fromEntries(fields.map(f=>[f,r[f]])));
-          done({data:one?result[0]:result,count:result.length})
+          done({data:one?result[0]:result,count:result.length,error:one && result.length>1?{code:'multiple'}:null})
         }
       };return q;
     }};
   const {POST}=compile('src/app/api/guard-book/feed/route.ts',{
+    '@/lib/book-identity':compile('src/lib/book-identity.ts'),
     '@/lib/book-feed':feed,'@/lib/supabase-server':{createServiceClient:()=>db}
   });
   return async (f,token='valid')=>{
