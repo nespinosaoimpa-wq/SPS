@@ -2,6 +2,7 @@
 
 import React, { createContext, useContext, useEffect, useState } from 'react';
 import { User, Session } from '@supabase/supabase-js';
+import { sameAccount } from '@/lib/book-session';
 import { supabase } from '@/lib/supabase';
 
 interface AuthContextType {
@@ -40,6 +41,13 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
       } catch (e) {}
     }
 
+    let version = 0;
+    const clearStale = (expected:number) => {
+      // Cerrar solo la sesión de este dispositivo y fuera del callback de Auth.
+      setTimeout(() => {
+        if (expected === version) void supabase.auth.signOut({scope:'local'}).catch(() => {});
+      },0);
+    };
     const initAuth = async () => {
       // 🛡️ TACTICAL BRIDGE: Check for temporary auth cookie from OAuth callback
       const getCookie = (name: string) => {
@@ -63,17 +71,17 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
       }
 
       try {
+        const initial = version;
         const { data: { session: supabaseSession } } = await supabase.auth.getSession();
+        if (initial !== version) return;
         const localUserJson = typeof window !== 'undefined' ? localStorage.getItem('704_user') : null;
         const localUser = localUserJson ? JSON.parse(localUserJson) : null;
 
         // 🛡️ HANDOVER SAFEGUARD: Prevent Guard A's stale Supabase session from bleeding into Guard B's login
         if (supabaseSession && localUser) {
-          const sessionEmail = supabaseSession.user?.email?.toLowerCase().trim();
-          const localEmail = localUser.email?.toLowerCase().trim();
-          if (sessionEmail && localEmail && sessionEmail !== localEmail) {
-            console.warn('[AuthProvider] Handover identity mismatch detected! Clearing stale session:', sessionEmail);
-            await supabase.auth.signOut().catch(() => {});
+          if (!sameAccount(supabaseSession.user, localUser)) {
+            clearStale(initial);
+            setSession(null);
             setUser(localUser);
             setRole(localUser.role || localUser.user_metadata?.role || null);
             setLoading(false);
@@ -90,6 +98,7 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
             .select('role')
             .eq('id', supabaseSession.user.id)
             .maybeSingle();
+          if (initial !== version) return;
           setRole(profile?.role || (supabaseSession.user.user_metadata?.role as string) || null);
         } else if (localUser) {
           setUser(localUser);
@@ -105,15 +114,15 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
     initAuth();
 
     // 2. Listen for auth changes
-    const { data: { subscription } } = supabase.auth.onAuthStateChange(async (_event, session) => {
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
+      const current = ++version;
       const localUserJson = typeof window !== 'undefined' ? localStorage.getItem('704_user') : null;
       const localUser = localUserJson ? JSON.parse(localUserJson) : null;
 
       if (session?.user && localUser) {
-        const sessionEmail = session.user.email?.toLowerCase().trim();
-        const localEmail = localUser.email?.toLowerCase().trim();
-        if (sessionEmail && localEmail && sessionEmail !== localEmail) {
-          console.warn('[AuthProvider] Mismatch in auth state change, enforcing current login:', localEmail);
+        if (!sameAccount(session.user,localUser)) {
+          clearStale(current);
+          setSession(null);
           setUser(localUser);
           setRole(localUser.role || localUser.user_metadata?.role || null);
           setLoading(false);
@@ -125,12 +134,21 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
       setUser(session?.user ?? localUser ?? null);
       
       if (session?.user) {
-        const { data: profile } = await supabase
-          .from('users')
-          .select('role')
-          .eq('id', session.user.id)
-          .maybeSingle();
-        setRole(profile?.role || (session.user.user_metadata?.role as string) || localUser?.role || null);
+        // Consultar el perfil fuera del bloqueo de Supabase Auth.
+        setRole(null);
+        setTimeout(async () => {
+          if (current !== version) return;
+          try {
+            const {data:profile} = await supabase.from('users').select('role')
+              .eq('id',session.user.id).maybeSingle();
+            if (current === version) setRole(profile?.role || session.user.user_metadata?.role || localUser?.role || null);
+          } catch {
+            if (current === version) setRole(null);
+          } finally {
+            if (current === version) setLoading(false);
+          }
+        },0);
+        return;
       } else if (localUser) {
         setUser(localUser);
         setRole(localUser.role || localUser.user_metadata?.role || null);
@@ -142,6 +160,7 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
     });
 
     return () => {
+      version++;
       subscription.unsubscribe();
     };
   }, []);

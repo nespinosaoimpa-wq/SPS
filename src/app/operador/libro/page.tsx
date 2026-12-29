@@ -10,6 +10,7 @@ import {
 import { Card } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
 import Link from 'next/link';
+import { sameAccount } from '@/lib/book-session';
 import { useShift } from '@/components/providers/ShiftProvider';
 import { useAuth } from '@/components/providers/AuthProvider';
 import { useBook } from '@/lib/use-book-feed';
@@ -39,6 +40,16 @@ const getTypeConfig = (type: string) =>
 
 // ─── Component ───────────────────────────────────────────────────────────────
 export default function GuardBookPage() {
+  const {user,session} = useAuth();
+  const {shiftData,isShiftActive} = useShift();
+  const shift = shiftData as any;
+  const identity = JSON.stringify([user?.id,user?.email,session?.user.id,session?.user.email,
+    isShiftActive,shift?.id,shift?.shift_id,shift?.operator_id,shift?.resource_id,
+    shift?.objective_id,shift?.current_objective_id]);
+  return <BookView key={identity} />;
+}
+
+function BookView() {
   const { isShiftActive, shiftData, theme } = useShift();
   const { user } = useAuth();
 
@@ -113,6 +124,8 @@ export default function GuardBookPage() {
     setSubmitError(null);
 
     try {
+      const {data:{session}} = await supabase.auth.getSession();
+      if (!sameAccount(session?.user,user)) throw Error('La cuenta cambió. Revisá el turno antes de guardar.');
       const opId = resourceId || user?.id;
       const { error: dbErr } = await supabase.from('guard_book_entries').insert({
         objective_id: objectiveId,
@@ -184,6 +197,7 @@ export default function GuardBookPage() {
 
       {/* ── Content ── */}
       <div className="max-w-3xl mx-auto px-4 -mt-4 relative z-10 space-y-6">
+        {status}
         {/* ── New Entry Form ── */}
         <Card
           className={cn(
@@ -217,6 +231,7 @@ export default function GuardBookPage() {
             </div>
 
             <textarea
+              disabled={!canPublish && !newContent}
               value={newContent}
               onChange={(e) => setNewContent(e.target.value)}
               placeholder="Escribí tu novedad del servicio aquí..."
@@ -287,7 +302,6 @@ export default function GuardBookPage() {
           </div>
         </div>
 
-        {status}
         {hasMore && !filtered.length && <p>Sin coincidencias en este tramo. Podés seguir buscando.</p>}
         {/* ── Entries Timeline ── */}
         <div className="space-y-3">

@@ -8,6 +8,7 @@ import {
   RefreshCw, Building2, Filter, Globe, Printer
 } from 'lucide-react';
 import { Button } from '@/components/ui/Button';
+import { useAuth } from '@/components/providers/AuthProvider';
 import { useBook } from '@/lib/use-book-feed';
 import { cn } from '@/lib/utils';
 import DailyScorecard from '@/components/gerente/DailyScorecard';
@@ -149,6 +150,13 @@ function AbandonDuration({ seconds }: { seconds?: number | null }) {
 
 // ─── Main Page ────────────────────────────────────────────────────────────────
 export default function GuardBookPage() {
+  const {user,session} = useAuth();
+  
+  const identity = JSON.stringify([user?.id,user?.email,session?.user.id,session?.user.email]);
+  return <BookView key={identity} />;
+}
+
+function BookView() {
   const [searchTerm, setSearchTerm] = useState('');
   const [filterType, setFilterType] = useState('all');
   const [filterObjective, setFilterObjective] = useState('all');

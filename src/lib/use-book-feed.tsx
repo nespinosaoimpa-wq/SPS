@@ -1,13 +1,14 @@
 'use client';
 
 import {useCallback,useEffect,useRef,useState} from 'react';
+import {sameAccount} from '@/lib/book-session';
 import {supabase} from '@/lib/supabase';
 import {books,combine,collectReport,Cursor,Filters,Read,rowKey,uuid} from '@/lib/book-feed';
 import {useAuth} from '@/components/providers/AuthProvider';
 
 async function requestPage(f:Read, account:string, signal?:AbortSignal) {
   const {data:{session}}=await supabase.auth.getSession();
-  if (!session || session.user.email?.toLowerCase()!==account || !account)
+  if (!session || !account || !sameAccount(session.user, JSON.parse(account)))
     throw Error('El libro requiere una sesión verificada. Volvé a ingresar.');
   const res=await fetch('/api/guard-book/feed',{
     method:'POST',cache:'no-store',signal,
@@ -24,9 +25,8 @@ async function requestPage(f:Read, account:string, signal?:AbortSignal) {
 export function useBook(filters:Filters, manager:boolean) {
   const {user,session}=useAuth();
   // No mezclar el usuario local de un relevo con otra sesión abierta en el dispositivo.
-  const account=session?.access_token && session.user.id===user?.id &&
-    session.user.email?.toLowerCase()===user?.email?.toLowerCase()
-    ? user?.email?.toLowerCase() || '' : '';
+  const account=session?.access_token && sameAccount(session.user,user)
+    ? JSON.stringify({id:session.user.id,email:session.user.email?.trim().toLowerCase()}) : '';
   const [revision,reload]=useState(0);
   const refresh=useCallback(()=>reload(v=>v+1),[]);
   const [error,setError]=useState('');
@@ -67,7 +67,7 @@ export function useBook(filters:Filters, manager:boolean) {
     setView({key,rows:[],next:null});
     if (!account) {
       setPending(false);
-      setError('El libro requiere una sesión verificada. Volvé a ingresar.');
+      setError('El libro requiere una sesión verificada. Ingresá con tu cuenta personal. Si solo tenés PIN, contactá al supervisor.');
       return ()=>abort.abort();
     }
     if (!manager && !f.objective) {

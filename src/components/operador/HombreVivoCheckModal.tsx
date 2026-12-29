@@ -1,5 +1,6 @@
 'use client';
 
+import { alarmPoll } from '@/lib/alarm-poll';
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Activity, CheckCircle2 } from 'lucide-react';
@@ -51,14 +52,17 @@ export default function HombreVivoCheckModal({
 
   // Fetch operator's resource details to match operator_id accurately
   useEffect(() => {
+    let disposed = false;
+    userResourceRef.current = null;
     const fetchUserResource = async () => {
       if (!user?.id && !user?.email) return;
       try {
         const { data: res1 } = await supabase
           .from('resources')
-          .select('id, name, user_id, profile_id, assigned_to, email')
-          .or(`id.eq.${user.id},assigned_to.eq.${user.id},user_id.eq.${user.id},profile_id.eq.${user.id}`);
+          .select('id, name, profile_id, assigned_to, email')
+          .or(`id.eq.${user.id},assigned_to.eq.${user.id},profile_id.eq.${user.id}`);
 
+        if (disposed) return;
         if (res1 && res1.length > 0) {
           userResourceRef.current = res1[0];
           return;
@@ -67,16 +71,17 @@ export default function HombreVivoCheckModal({
         if (user?.email) {
           const { data: res2 } = await supabase
             .from('resources')
-            .select('id, name, user_id, profile_id, assigned_to, email')
+            .select('id, name, profile_id, assigned_to, email')
             .eq('email', user.email);
 
-          if (res2 && res2.length > 0) {
+          if (!disposed && res2 && res2.length > 0) {
             userResourceRef.current = res2[0];
           }
         }
       } catch (e) {}
     };
     fetchUserResource();
+    return () => { disposed = true; };
   }, [user?.id, user?.email]);
 
   const isTargetOperator = useCallback((alarm: any) => {
@@ -96,7 +101,6 @@ export default function HombreVivoCheckModal({
     if (userResourceRef.current) {
       const r = userResourceRef.current;
       if (r.id) myIds.add(String(r.id));
-      if (r.user_id) myIds.add(String(r.user_id));
       if (r.profile_id) myIds.add(String(r.profile_id));
       if (r.assigned_to) myIds.add(String(r.assigned_to));
       if (r.email) myIds.add(String(r.email).toLowerCase());
@@ -236,8 +240,8 @@ export default function HombreVivoCheckModal({
 
   // ═══════════ STRATEGY 3: Polling fallback for active alarms every 3 seconds ═══════════
   useEffect(() => {
-    const checkForPendingAlarms = async () => {
-      if (activeCheck) return;
+    if (activeCheck) return;
+    const {wake: checkForPendingAlarms, stop} = alarmPoll(async signal => {
 
       try {
         const tenMinutesAgo = new Date(Date.now() - 10 * 60 * 1000).toISOString();
@@ -250,21 +254,22 @@ export default function HombreVivoCheckModal({
           .eq('status', 'active')
           .gte('created_at', tenMinutesAgo)
           .order('created_at', { ascending: false })
-          .limit(10);
+          .limit(10).abortSignal(signal);
+        if (signal.aborted) return false;
 
         if (alarmsData && alarmsData.length > 0) {
           for (const alarm of alarmsData) {
             if (!answeredAlarmIdsRef.current.has(alarm.id) && alarm.id !== lastSeenAlarmRef.current && isTargetOperator(alarm)) {
-              console.log('[HombreVivo] 🔄 POLLING encontró alarma activa para operador:', alarm);
               triggerCheckModal(alarm);
-              return;
+              return true;
             }
           }
         }
       } catch (e) {
         console.warn('[HombreVivoPolling] Error:', e);
       }
-    };
+      return false;
+    });
 
     checkForPendingAlarms();
     pollingRef.current = setInterval(checkForPendingAlarms, 3000);
@@ -292,6 +297,7 @@ export default function HombreVivoCheckModal({
     }
 
     return () => {
+      stop();
       if (pollingRef.current) clearInterval(pollingRef.current);
       window.removeEventListener('focus', onVisibilityOrFocus);
       document.removeEventListener('visibilitychange', onVisibilityOrFocus);

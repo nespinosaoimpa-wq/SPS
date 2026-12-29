@@ -9,6 +9,7 @@ import { Button } from '@/components/ui/Button';
 import { Card, CardContent } from '@/components/ui/Card';
 import { Input } from '@/components/ui/Input';
 import { supabase } from '@/lib/supabase';
+import { restoreLogin } from '@/lib/book-session';
 import { api } from '@/lib/api';
 import { cn } from '@/lib/utils';
 
@@ -47,8 +48,11 @@ export default function LoginPage() {
       
       // 🛡️ ATOMIC HANDOVER PURGE: Clear previous guard session and shift keys before authenticating new user
       try {
-        await supabase.auth.signOut();
-      } catch (e) {}
+        const {error} = await supabase.auth.signOut({scope:'local'});
+        if (error) throw error;
+      } catch {
+        throw Error('No se pudo cerrar la sesión anterior. Reintentá el ingreso.');
+      }
 
       if (typeof window !== 'undefined') {
         localStorage.removeItem('704_active_shift');
@@ -67,6 +71,7 @@ export default function LoginPage() {
       });
 
       if (result.user) {
+        await restoreLogin(supabase.auth, result.user, result.session);
         // Clear previous operator shift keys from shared company device
         localStorage.removeItem('704_active_shift');
         localStorage.removeItem('704_current_shift');

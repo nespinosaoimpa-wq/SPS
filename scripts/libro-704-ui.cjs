@@ -50,10 +50,21 @@ async function run(){
     globalThis.send({new:{id}});await wait();
     check(document.body.innerText.includes('CAMBIO')&&!document.body.innerText.includes('PRUEBA-1-FIN'),'reemplazo');
     check(reads.filter(r=>!r.catalog).length===3 && reads.at(-1).event.id===id,'consulta puntual');
+    const draft=document.body.find(b=>b.tagName==='TEXTAREA');
+    if(Component===Operator){
+      check(draft,'campo de novedad');
+      draft[Object.keys(draft).find(k=>k.startsWith('__reactProps'))].onChange({target:{value:'BORRADOR DEL TURNO'}});
+      await wait();
+      check(draft.value==='BORRADOR DEL TURNO','carga de borrador');
+    }
     for(const mode of ['pin','handoff']){
       globalThis.mode=mode;
       root.render(<Component/>);await wait();
       check(!document.body.innerText.includes('CAMBIO') && document.body.innerText.includes('sesión verificada'),mode);
+      if(Component===Operator){
+        const field=document.body.find(b=>b.tagName==='TEXTAREA');
+        check(field && field!==draft && !field.value,'sin borrador ajeno');
+      }
       check(reads.filter(r=>!r.catalog).length===3,'sin consultas al perder sesión');
     }
     globalThis.testRows[0].content='PRUEBA-1-FIN';
