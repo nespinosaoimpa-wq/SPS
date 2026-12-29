@@ -4,7 +4,8 @@ import React, { useEffect, useState, useRef } from 'react';
 import mapboxgl from 'mapbox-gl';
 import 'mapbox-gl/dist/mapbox-gl.css';
 import { supabase } from '@/lib/supabase';
-import { Shield, Clock, User, ChevronRight } from 'lucide-react';
+import {roundEnd,roundGeometry,readRound} from '@/lib/round-geometry';
+import { Shield, ChevronRight } from 'lucide-react';
 
 // Configure Mapbox Token
 mapboxgl.accessToken = process.env.NEXT_PUBLIC_MAPBOX_ACCESS_TOKEN || process.env.NEXT_PUBLIC_MAPBOX_TOKEN || '';
@@ -20,41 +21,42 @@ export default function RecorridosTab({ objectiveId }: RecorridosTabProps) {
   const [selectedRound, setSelectedRound] = useState<any>(null);
   const [isLoading, setIsLoading] = useState(true);
 
-  // Markers refs for start and end
-  const startMarkerRef = useRef<mapboxgl.Marker | null>(null);
-  const endMarkerRef = useRef<mapboxgl.Marker | null>(null);
+  const [requested,setRequested]=useState(false);
+  const [ready,setReady]=useState(false);
+  const [notice,setNotice]=useState('');
+  const [listError,setListError]=useState(false);
   const popupRef = useRef<mapboxgl.Popup | null>(null);
 
-  // 1. Fetch patrol rounds history (last 5 days)
-  useEffect(() => {
-    const fetchRounds = async () => {
-      setIsLoading(true);
-      
-      const { data, error } = await supabase
-        .from('patrol_rounds')
-        .select(`
-          *,
-          resources(name)
-        `)
-        .eq('objective_id', objectiveId)
-        .order('created_at', { ascending: false })
-        .limit(30);
-
-      if (error) {
-        console.error('Error fetching patrol rounds:', error);
-      } else {
-        setRounds(data || []);
+  useEffect(()=>{
+    let stale=false;
+    setSelectedRound(null);
+    setRounds([]);
+    setListError(false);
+    setIsLoading(true);
+    async function list(){
+      const result=await supabase.from('patrol_rounds')
+        .select('id,objective_id,resource_id,operator_id,started_at,round_start,start_at,created_at,ended_at,round_end,end_at')
+        .eq('objective_id',objectiveId).order('created_at',{ascending:false}).limit(30);
+      if(stale)return;
+      if(result.error||!result.data)throw Error();
+      const ids=Array.from(new Set(result.data.map(r=>r.resource_id||r.operator_id).filter(Boolean)));
+      const names=new Map<string,string>();
+      if(ids.length){
+        const staff=await supabase.from('resources').select('id,name').in('id',ids);
+        staff.data?.forEach(r=>names.set(r.id,r.name));
       }
-      setIsLoading(false);
-    };
-
-    fetchRounds();
-  }, [objectiveId]);
+      if(!stale)setRounds(result.data.map(r=>({...r,name:names.get(r.resource_id||r.operator_id)})));
+    }
+    list().catch(()=>{if(!stale)setListError(true)}).finally(()=>{if(!stale)setIsLoading(false)});
+    return ()=>{stale=true};
+  },[objectiveId]);
 
   // 2. Initialize isolated Mapbox instance
   useEffect(() => {
-    if (!mapContainer.current) return;
+    if (!requested||!mapContainer.current) return;
 
+    if(!mapboxgl.accessToken){setNotice('Falta la configuración del mapa.');return;}
+    try {
     map.current = new mapboxgl.Map({
       container: mapContainer.current,
       style: 'mapbox://styles/mapbox/light-v11',
@@ -64,9 +66,12 @@ export default function RecorridosTab({ objectiveId }: RecorridosTabProps) {
       antialias: true
     });
 
-    map.current.on('style.load', () => {
+    } catch {setNotice('El dispositivo no pudo iniciar el mapa.');return;}
+    const instance=map.current;
+    instance.on('error',()=>{if(map.current===instance && !instance.getSource('route-main'))setNotice('No se pudo iniciar el mapa. Revisá la conexión.');});
+    instance.on('style.load', () => {
       const currentMap = map.current;
-      if (!currentMap) return;
+      if (currentMap!==instance) return;
 
       const layers = currentMap.getStyle().layers;
       let labelLayerId;
@@ -156,7 +161,8 @@ export default function RecorridosTab({ objectiveId }: RecorridosTabProps) {
         source: 'route-points',
         paint: {
           'circle-radius': ['interpolate', ['linear'], ['zoom'], 12, 4, 18, 12],
-          'circle-color': 'transparent',
+          'circle-color': ['case', ['==',['get','ambiguous'],true], '#b45309', '#166534'],
+          'circle-opacity': 0.76,
           'circle-stroke-color': [
             'case',
             ['boolean', ['feature-state', 'hover'], false],
@@ -167,6 +173,7 @@ export default function RecorridosTab({ objectiveId }: RecorridosTabProps) {
         }
       });
 
+      setReady(true);
       popupRef.current = new mapboxgl.Popup({
         closeButton: false,
         closeOnClick: false,
@@ -203,7 +210,7 @@ export default function RecorridosTab({ objectiveId }: RecorridosTabProps) {
             </div>
             <div style="display: flex; flex-direction: column; gap: 4px">
               <div style="display: flex; justify-content: space-between; font-size: 11px">
-                <span style="font-weight: 700; color: #a1a1aa">Hora:</span>
+                <span style="font-weight: 700; color: #a1a1aa">Registro:</span>
                 <span style="font-family: monospace; font-weight: 900">${props?.time}</span>
               </div>
               <div style="display: flex; justify-content: space-between; font-size: 11px">
@@ -238,96 +245,64 @@ export default function RecorridosTab({ objectiveId }: RecorridosTabProps) {
     });
 
     return () => {
+      popupRef.current?.remove();
       map.current?.remove();
+      map.current=null;
     };
-  }, []);
+  }, [requested]);
 
-  // 3. Process selected round
-  useEffect(() => {
-    if (!map.current || !map.current.isStyleLoaded() || !selectedRound) return;
-    
-    const loadAndRenderTelemetry = async () => {
-      let telemetry = selectedRound.telemetry_path || [];
-      
-      // Fallback: fetch from patrol_trace table if telemetry_path is empty
-      if (!Array.isArray(telemetry) || telemetry.length === 0) {
-        const { data: trace } = await supabase
-          .from('patrol_trace')
-          .select('latitude, longitude, speed, accuracy, created_at')
-          .eq('round_id', selectedRound.id)
-          .order('created_at', { ascending: true });
-
-        if (trace && trace.length > 0) {
-          telemetry = trace.map((pt: any) => ({
-            lat: Number(pt.latitude),
-            lng: Number(pt.longitude),
-            speed: pt.speed,
-            accuracy: pt.accuracy,
-            timestamp: pt.created_at
-          }));
+  useEffect(()=>{
+    const current=map.current;
+    if(!ready||!current)return;
+    const ctrl=new AbortController();
+    const source=(name:string)=>current.getSource(name) as mapboxgl.GeoJSONSource;
+    popupRef.current?.remove();
+    for(const name of ['route-shadow','route-main','route-points']){
+      current.removeFeatureState({source:name});
+      source(name)?.setData({type:'FeatureCollection',features:[]});
+    }
+    if(!selectedRound||selectedRound.objective_id!==objectiveId){setNotice('');return}
+    setNotice('Cargando registros…');
+    async function draw(){
+      const rows=await readRound(supabase,objectiveId,selectedRound.id,ctrl.signal);
+      if(!rows||ctrl.signal.aborted)return;
+      const g=roundGeometry(rows);
+      if(!g.points.length){setNotice(rows.length?'No hay puntos válidos.':'Sin puntos registrados para este rondín.');return}
+      const lines:GeoJSON.FeatureCollection={type:'FeatureCollection',features:g.lines.map(coordinates=>({
+        type:'Feature',properties:{},geometry:{type:'LineString',coordinates}
+      }))};
+      const formatter=new Intl.DateTimeFormat('es-AR',{timeZone:'America/Argentina/Buenos_Aires',
+        hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});
+      const dots:GeoJSON.FeatureCollection={type:'FeatureCollection',features:g.points.map((p,id)=>({
+        type:'Feature',id,geometry:{type:'Point',coordinates:p.xy},properties:{
+          time:formatter.format(p.ms),ambiguous:p.ambiguous,
+          speed:p.speed===null?'—':(p.speed*3.6).toFixed(1),
+          accuracy:p.accuracy===null?'—':p.accuracy.toFixed(1)
         }
-      }
-
-      if (!Array.isArray(telemetry) || telemetry.length === 0) return;
-
-      const coords = telemetry.map((pt: any) => [pt.lng, pt.lat]);
-      
-      const lineString: GeoJSON.Feature = {
-        type: 'Feature',
-        geometry: { type: 'LineString', coordinates: coords },
-        properties: {}
-      };
-
-      const pointsCollection: GeoJSON.FeatureCollection = {
-        type: 'FeatureCollection',
-        features: telemetry.map((pt: any, i: number) => ({
-          type: 'Feature',
-          id: i,
-          geometry: { type: 'Point', coordinates: [pt.lng, pt.lat] },
-          properties: {
-            time: pt.timestamp ? new Date(pt.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : 'N/A',
-            speed: pt.speed ? Number(pt.speed).toFixed(1) : '0.0',
-            accuracy: pt.accuracy ? Number(pt.accuracy).toFixed(1) : '0'
-          }
-        }))
-      };
-
-      const currentMap = map.current;
-      if (!currentMap) return;
-
-      (currentMap.getSource('route-shadow') as mapboxgl.GeoJSONSource)?.setData(lineString);
-      (currentMap.getSource('route-main') as mapboxgl.GeoJSONSource)?.setData(lineString);
-      (currentMap.getSource('route-points') as mapboxgl.GeoJSONSource)?.setData(pointsCollection);
-
-      if (startMarkerRef.current) startMarkerRef.current.remove();
-      if (endMarkerRef.current) endMarkerRef.current.remove();
-
-      const startEl = document.createElement('div');
-      startEl.className = 'w-4 h-4 bg-emerald-500 rounded-full border-2 border-white shadow-lg';
-      startMarkerRef.current = new mapboxgl.Marker({ element: startEl, pitchAlignment: 'map', rotationAlignment: 'map' })
-        .setLngLat(coords[0] as [number, number])
-        .addTo(currentMap);
-
-      const endEl = document.createElement('div');
-      endEl.className = 'w-4 h-4 bg-red-500 rounded-full border-2 border-white shadow-lg';
-      endMarkerRef.current = new mapboxgl.Marker({ element: endEl, pitchAlignment: 'map', rotationAlignment: 'map' })
-        .setLngLat(coords[coords.length - 1] as [number, number])
-        .addTo(currentMap);
-
-      const bounds = new mapboxgl.LngLatBounds();
-      coords.forEach((coord: any) => bounds.extend(coord));
-      currentMap.fitBounds(bounds, { padding: 50, pitch: 45, duration: 1000 });
-    };
-
-    loadAndRenderTelemetry();
-  }, [selectedRound]);
+      }))};
+      if(ctrl.signal.aborted||!current)return;
+      source('route-shadow').setData(lines);
+      source('route-main').setData(lines);
+      source('route-points').setData(dots);
+      const bounds=new mapboxgl.LngLatBounds();
+      g.points.forEach(p=>bounds.extend(p.xy));
+      current.fitBounds(bounds,{padding:45,maxZoom:18,duration:400});
+      setNotice([g.points.length+' puntos · '+g.lines.length+' tramos estimados',
+        g.ambiguous?g.ambiguous+' en ámbar con hora compartida y orden incierto':'',
+        g.gaps?g.gaps+' intervalos mayores a 90 s':'',
+        g.invalid?g.invalid+' registros inválidos':'',
+        g.undated?'Sin línea por falta de hora':''].filter(Boolean).join(' · '));
+    }
+    draw().catch(()=>{if(!ctrl.signal.aborted)setNotice('No se pudo cargar el recorrido completo. Volvé a seleccionar el rondín.')});
+    return ()=>{ctrl.abort();current.stop()};
+  },[selectedRound,ready,objectiveId]);
 
   return (
-    <div className="flex h-[600px] w-full rounded-2xl overflow-hidden border border-zinc-200 shadow-sm bg-zinc-50">
-      <div className="w-[35%] min-w-[320px] max-w-[400px] h-full flex flex-col bg-zinc-50 border-r border-zinc-200">
+    <div className="flex flex-col md:flex-row h-[710px] md:h-[600px] w-full rounded-2xl overflow-hidden border border-zinc-200 shadow-sm bg-zinc-50">
+      <div className="w-full md:w-[35%] md:min-w-[320px] md:max-w-[400px] h-[290px] md:h-full flex flex-col bg-zinc-50 border-r border-zinc-200">
         <div className="p-5 border-b border-zinc-200 bg-white">
           <h2 className="text-sm font-black text-zinc-900 uppercase tracking-tight">Auditoría de Recorridos</h2>
-          <p className="text-[10px] text-zinc-500 font-bold uppercase tracking-widest mt-1">Historial Completo</p>
+          <p className="text-[10px] text-zinc-500 font-bold uppercase tracking-widest mt-1">Últimos 30 rondines</p>
         </div>
         
         <div className="flex-1 overflow-y-auto p-4 space-y-3">
@@ -335,10 +310,10 @@ export default function RecorridosTab({ objectiveId }: RecorridosTabProps) {
             <div className="flex justify-center items-center h-full">
               <div className="w-8 h-8 border-2 border-zinc-200 border-t-[#D4AF37] rounded-full animate-spin"></div>
             </div>
-          ) : rounds.length > 0 ? (
+          ) : listError ? <p role="alert">No se pudo consultar el historial.</p> : rounds.length > 0 ? (
             rounds.map((round) => {
-              const startIso = round.started_at || round.round_start || round.created_at;
-              const endIso = round.ended_at || round.round_end;
+              const startIso = round.started_at || round.start_at || round.round_start || round.created_at;
+              const endIso = roundEnd(round);
               const start = startIso ? new Date(startIso) : new Date();
               const end = endIso ? new Date(endIso) : null;
               const isSelected = selectedRound?.id === round.id;
@@ -346,7 +321,7 @@ export default function RecorridosTab({ objectiveId }: RecorridosTabProps) {
               return (
                 <div 
                   key={round.id}
-                  onClick={() => setSelectedRound(round)}
+                  onClick={() => {setRequested(true);setSelectedRound({...round})}}
                   className={`w-full text-left p-4 rounded-xl cursor-pointer transition-all bg-white shadow-sm border ${isSelected ? 'border-[#D4AF37] ring-1 ring-[#D4AF37]/50' : 'border-zinc-200 hover:border-zinc-300'}`}
                 >
                   <div className="flex items-start justify-between mb-3">
@@ -355,10 +330,10 @@ export default function RecorridosTab({ objectiveId }: RecorridosTabProps) {
                         <Shield size={18} />
                       </div>
                       <div>
-                        <p className="text-xs font-black text-zinc-900 uppercase tracking-tight line-clamp-1">{round.resources?.name || 'Recurso Desconocido'}</p>
+                        <p className="text-xs font-black text-zinc-900 uppercase tracking-tight line-clamp-1">{round.name || 'Recurso Desconocido'}</p>
                         <div className="flex items-center gap-1.5 mt-0.5">
-                          <span className={`w-1.5 h-1.5 rounded-full ${end ? 'bg-zinc-300' : 'bg-emerald-500 animate-pulse'}`}></span>
-                          <span className="text-[9px] font-black uppercase tracking-widest text-zinc-500">{end ? 'Completado' : 'Patrullando'}</span>
+                          <span className={`w-1.5 h-1.5 rounded-full ${end ? 'bg-zinc-300' : 'bg-amber-500'}`}></span>
+                          <span className="text-[9px] font-black uppercase tracking-widest text-zinc-500">{end ? 'Completado' : 'Sin cierre registrado'}</span>
                         </div>
                       </div>
                     </div>
@@ -369,12 +344,12 @@ export default function RecorridosTab({ objectiveId }: RecorridosTabProps) {
                     <div className="flex items-center gap-4">
                       <div className="flex flex-col">
                         <span className="text-[8px] font-black uppercase tracking-[0.2em] text-zinc-400">Inicio</span>
-                        <span className="text-[10px] font-mono font-black text-zinc-900">{start.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
+                        <span className="text-[10px] font-mono font-black text-zinc-900">{start.toLocaleString('es-AR',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit',timeZone:'America/Argentina/Buenos_Aires'})}</span>
                       </div>
                       <div className="w-px h-6 bg-zinc-200"></div>
                       <div className="flex flex-col">
                         <span className="text-[8px] font-black uppercase tracking-[0.2em] text-zinc-400">Fin</span>
-                        <span className="text-[10px] font-mono font-black text-zinc-900">{end ? end.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '--:--'}</span>
+                        <span className="text-[10px] font-mono font-black text-zinc-900">{end ? end.toLocaleTimeString('es-AR',{hour:'2-digit',minute:'2-digit',timeZone:'America/Argentina/Buenos_Aires'}) : '--:--'}</span>
                       </div>
                     </div>
                   </div>
@@ -391,6 +366,9 @@ export default function RecorridosTab({ objectiveId }: RecorridosTabProps) {
 
       <div className="flex-1 relative bg-zinc-200">
         <div ref={mapContainer} className="w-full h-full" />
+        {selectedRound && <div role="status" className="absolute bottom-7 left-3 right-3 rounded-lg bg-white/95 p-3 text-xs text-zinc-900 shadow">
+          {notice||'Preparando el mapa…'}
+        </div>}
         {!selectedRound && (
           <div className="absolute inset-0 bg-white/60 backdrop-blur-sm flex flex-col items-center justify-center z-10 transition-opacity">
             <div className="w-16 h-16 bg-white rounded-2xl flex items-center justify-center shadow-xl border border-zinc-200 mb-4">
