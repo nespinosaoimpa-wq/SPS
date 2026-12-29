@@ -1,16 +1,22 @@
 // Ejecutar como proceso independiente desde la raíz. Solo datos ficticios.
 const esbuild=require('esbuild'),fs=require('node:fs'),path=require('node:path');
 
+const {fixture,data}=require('../tests/fixtures/libro-704.cjs');
+const records=data.map((row,i)=>({...row,content:'PRUEBA-'+(i+1)+'-FIN'}));
+globalThis.makeReader=role=>fixture(role,'active',records);
+globalThis.testRows=records;
+globalThis.mode='valid';
 const tmp=fs.mkdtempSync(path.join(require('node:os').tmpdir(),'sps-ui-'));
 fs.writeFileSync(path.join(tmp,'motion.js'),"const React=require('react');export const motion=new Proxy({},{get:(_,k)=>k});export const AnimatePresence=React.Fragment");
 const aliases=Object.fromEntries(['@/lib/supabase','@/components/providers/AuthProvider','@/components/providers/ShiftProvider','@/lib/profile-resolver','next/link'].map(k=>[k,path.join(tmp,'fake.js')]));
 fs.writeFileSync(aliases['next/link'],`
 export const user={email:'test@example.invalid',id:'guard'};
 const shiftData={operator_id:'guard',objective_id:'11111111-2222-4333-8444-000000000900'};
-export const useAuth=()=>({user}),useShift=()=>({shiftData,isShiftActive:true,theme:'light'});
+const session=()=>globalThis.mode==='pin'?null:{user:globalThis.mode==='handoff'?{...user,id:'other'}:user,access_token:'valid'};
+export const useAuth=()=>({user,session:session()}),useShift=()=>({shiftData,isShiftActive:true,theme:'light'});
 export const resolveOperatorProfileDirect=async()=>null;
 export default 'a';
-export const supabase={auth:{getSession:async()=>({data:{session:{user,access_token:'mock'}}})},
+export const supabase={auth:{getSession:async()=>({data:{session:session()}})},
   channel:()=>({on(_,f,cb){if(f.table==='guard_book_entries')globalThis.send=cb;return this},subscribe(cb){cb('SUBSCRIBED')}}),
   removeChannel:()=>{}};
 `);
@@ -20,28 +26,37 @@ import {createRoot} from 'react-dom/client';
 import Manager from './src/app/gerente/libro/page';
 import Operator from './src/app/operador/libro/page';
 const wait=()=>new Promise(resolve=>setTimeout(resolve,180));
-const id='11111111-2222-4333-8444-000000000001';
-const row={id,content:'PRUEBA-UNO',created_at:'2026-12-01T12:00:00Z',source:'guard_book_entries',entry_type:'novedad',resource_id:'guard',objective_id:'o'};
+const id=globalThis.testRows[0].id;
 let reads=[];
 globalThis.fetch=async(url,options)=>{
   if(url!=='/api/guard-book/feed')throw Error('Servicio no simulado');
   const f=JSON.parse(options.body); reads.push(f);
-  const r=f.catalog?{objectives:[]}:{rows:[f.cursor?{...row,id:'two',content:'PRUEBA-DOS'}:f.event?{...row,content:'CAMBIO'}:row],
-    people:{guard:{name:'Operador'}},sites:{o:{name:'Objetivo'}},next:f.cursor||f.event?null:{time:row.created_at,id}};
-  return Response.json(r)
+  const {code,...body}=await globalThis.readMock(f,options.headers.Authorization.split(' ')[1]);
+  return Response.json(body,{status:code})
 };
 const root=createRoot(document.body);
 const check=(ok,label)=>{if(!ok)throw Error(label+' '+JSON.stringify(reads))};
 async function run(){
   for(const Component of [Manager,Operator]){
+    globalThis.mode='valid';
+    globalThis.readMock=globalThis.makeReader(Component===Manager?'Gerente':'vigilador');
     reads=[];root.render(<Component/>);await wait();await wait();
-    check(document.body.innerText.includes('PRUEBA-UNO'),'inicio');
+    check(document.body.innerText.includes('PRUEBA-1-FIN'),'inicio');
     const older=document.body.find(b=>b.tagName==='BUTTON' && b.innerText.includes('Cargar registros'));
     check(older,'botón');older.click();await wait();
-    check(document.body.innerText.includes('PRUEBA-DOS'),'página');
+    check(document.body.innerText.includes('PRUEBA-31-FIN'),'página');
+    globalThis.testRows[0].content='CAMBIO';
+    globalThis.readMock=globalThis.makeReader(Component===Manager?'Gerente':'vigilador');
     globalThis.send({new:{id}});await wait();
-    check(document.body.innerText.includes('CAMBIO')&&!document.body.innerText.includes('PRUEBA-UNO'),'reemplazo');
+    check(document.body.innerText.includes('CAMBIO')&&!document.body.innerText.includes('PRUEBA-1-FIN'),'reemplazo');
     check(reads.filter(r=>!r.catalog).length===3 && reads.at(-1).event.id===id,'consulta puntual');
+    for(const mode of ['pin','handoff']){
+      globalThis.mode=mode;
+      root.render(<Component/>);await wait();
+      check(!document.body.innerText.includes('CAMBIO') && document.body.innerText.includes('sesión verificada'),mode);
+      check(reads.filter(r=>!r.catalog).length===3,'sin consultas al perder sesión');
+    }
+    globalThis.testRows[0].content='PRUEBA-1-FIN';
   }
   root.unmount(); console.log('SPS_OK',ComponentLabel);
 }
@@ -50,8 +65,10 @@ run().catch(e=>{console.error(e);process.exitCode=1});
 `;
 try{
   aliases['framer-motion']=path.join(tmp,'motion.js');
-  esbuild.buildSync({stdin:{contents:src,resolveDir:process.cwd(),loader:'tsx'},alias:aliases,tsconfig:'tsconfig.json',
+  const build=esbuild.buildSync({metafile:true,stdin:{contents:src,resolveDir:process.cwd(),loader:'tsx'},alias:aliases,tsconfig:'tsconfig.json',
     bundle:true,nodePaths:[path.dirname(path.dirname(require.resolve('react/package.json')))],jsx:'automatic',define:{'process.env.NODE_ENV':'"production"'},outfile:path.join(tmp,'ui.js')});
+  const rejected=Object.keys(build.metafile.inputs).filter(p=>/src\/lib\/supabase|src\/lib\/profile-resolver|src\/components\/providers\//.test(p));
+  if(rejected.length)throw Error('El ensayo incluyó dependencias reales: '+rejected.join(','));
   // Adaptador mínimo en memoria. No intenta medir estilos ni el motor del navegador.
   class Element {
     constructor(name,text=''){

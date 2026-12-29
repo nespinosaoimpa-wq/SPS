@@ -22,11 +22,15 @@ async function requestPage(f:Read, account:string, signal?:AbortSignal) {
 }
 
 export function useBook(filters:Filters, manager:boolean) {
-  const {user}=useAuth();
-  const account=user?.email?.toLowerCase() || '';
+  const {user,session}=useAuth();
+  // No mezclar el usuario local de un relevo con otra sesión abierta en el dispositivo.
+  const account=session?.access_token && session.user.id===user?.id &&
+    session.user.email?.toLowerCase()===user?.email?.toLowerCase()
+    ? user?.email?.toLowerCase() || '' : '';
   const [revision,reload]=useState(0);
   const refresh=useCallback(()=>reload(v=>v+1),[]);
   const [error,setError]=useState('');
+  const [confirmed,setConfirmed]=useState('');
   const [pending,setPending]=useState(true);
   const [more,setMore]=useState(false);
   const [exporting,setExporting]=useState(false);
@@ -61,10 +65,16 @@ export function useBook(filters:Filters, manager:boolean) {
     setMore(false);
     setExporting(false);
     setView({key,rows:[],next:null});
+    if (!account) {
+      setPending(false);
+      setError('El libro requiere una sesión verificada. Volvé a ingresar.');
+      return ()=>abort.abort();
+    }
     if (!manager && !f.objective) {
       setPending(false);
       return ()=>abort.abort();
     }
+    setConfirmed('');
     setPending(true);
     let next:Cursor|null=null;
     let busy=false;
@@ -96,6 +106,7 @@ export function useBook(filters:Filters, manager:boolean) {
       try {
         const page=await requestPage({...f,cursor:next||undefined},account,signal);
         if (signal.aborted) return;
+        setConfirmed(key);
         next=page.next;
         const rows=page.rows.filter((r:any)=>!changed.has(rowKey(r)));
         setView(v=>v.key===key ? {key,rows:combine(v.rows,rows),next:page.next} : v);
@@ -148,6 +159,6 @@ export function useBook(filters:Filters, manager:boolean) {
   const pager=ready && view.next ? <button disabled={more} onClick={()=>loadMore.current()}
     className="my-4 w-full rounded-xl bg-slate-800 p-3 text-sm font-bold text-white">
     {more?'Cargando…':filters.search?'Continuar búsqueda en registros anteriores':'Cargar registros anteriores'}</button> : null;
-  return {rows:ready?view.rows:[],objectives:catalog.account===account?catalog.items:[],
+  return {canPublish:!!account && confirmed===key && ready && !pending,rows:ready?view.rows:[],objectives:catalog.account===account?catalog.items:[],
     loading:pending||!ready||filters.search!==term,refresh,report,exporting,status,pager,hasMore:ready&&!!view.next};
 }

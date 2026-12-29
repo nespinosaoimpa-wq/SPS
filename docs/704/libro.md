@@ -63,3 +63,7 @@ La rama no se fusionó. Para descartar la prueba basta con no promoverla. Si en 
 ## 7. Seguimiento del 29 de diciembre
 
 [Ensayos de perfiles, personal y ambas pantallas del libro](perfiles.md). [Comparación con SIGPAD](https://github.com/nespinosaoimpa-wq/Si.Ge.S/blob/dev/docs/ingenieria/comparacion-libro-704.md). La tabla del apartado 4 corresponde al corte original.
+
+## 8. Validación de sesiones
+
+[Ensayo local de las dos pantallas, PIN y relevo](aislamiento.md). No promover la segunda etapa hasta completar la validación con cuentas de prueba.

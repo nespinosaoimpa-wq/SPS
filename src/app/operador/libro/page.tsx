@@ -100,14 +100,14 @@ export default function GuardBookPage() {
   const [submitError,  setSubmitError]  = useState<string | null>(null);
 
   // ── Fetch Entries ────────────────────────────────────────────────────────
-  const {rows:filtered,refresh,loading,status,pager,hasMore}=useBook({
+  const {rows:filtered,refresh,canPublish,loading,status,pager,hasMore}=useBook({
     objective:objectiveId,from:filterDate,to:filterDate,
     type:activeFilter==='all'?undefined:activeFilter,search:searchQuery.trim()
   },false);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newContent.trim() || !objectiveId) return;
+    if (!canPublish || !newContent.trim() || !objectiveId) return;
 
     setSubmitting(true);
     setSubmitError(null);
@@ -236,7 +236,7 @@ export default function GuardBookPage() {
             <div className="flex justify-end">
               <Button
                 type="submit"
-                disabled={submitting || !newContent.trim()}
+                disabled={!canPublish || submitting || !newContent.trim()}
                 className="h-11 px-6 rounded-2xl font-black text-xs uppercase tracking-widest bg-primary text-black hover:bg-primary/90 flex items-center gap-2 shadow-lg disabled:opacity-40"
               >
                 {submitting ? <Loader2 size={16} className="animate-spin" /> : <Send size={16} />}
