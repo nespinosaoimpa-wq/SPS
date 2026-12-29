@@ -1,4 +1,4 @@
-import {accountClient,linkedAccount} from '@/lib/operator-account';
+import {accountClient,linkedAccount,personalRole} from '@/lib/operator-account';
 
 const reply=(body:unknown,status:number)=>Response.json(body,{status,headers:{'Cache-Control':'private, no-store'}});
 const denied=()=>reply({error:'Revisá tus credenciales personales, el perfil elegido y el vínculo con tu legajo.'},401);
@@ -15,9 +15,7 @@ export async function POST(request:Request){
     let accepted=false;
     try {
       const actor=await linkedAccount(db,data.user);
-      const job=actor?.role?.trim().toLowerCase();
-      const role=job==='gerente'?'gerente':
-        ['guardia','vigilador','operador','vigilante','vigilador / encargado'].includes(job)?'operador':null;
+      const role=personalRole(actor);
       // Solo después de autenticar la cuenta se explica el problema de vinculación.
       if(!role) return reply({
         error:'La cuenta se verificó. Pedí a gerencia que revise el vínculo y el rol de tu legajo. Conservá tu contraseña.'

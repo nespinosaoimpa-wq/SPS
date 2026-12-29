@@ -3,7 +3,7 @@
 import React, { useState } from 'react';
 import { motion } from 'framer-motion';
 import { Shield, Key, Mail, ChevronRight, UserCircle, Eye, EyeOff } from 'lucide-react';
-import { useRouter } from 'next/navigation';
+
 import Link from 'next/link';
 import { Button } from '@/components/ui/Button';
 import { Card, CardContent } from '@/components/ui/Card';
@@ -21,12 +21,20 @@ export default function LoginPage() {
   const [loading, setLoading] = useState(false);
   const [googleLoading, setGoogleLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const router = useRouter();
+  React.useEffect(()=>{
+    if(new URLSearchParams(window.location.search).get('error')==='cuenta')
+      setError('No se pudo verificar el ingreso. Consultá con gerencia antes de cambiar tu contraseña.');
+  },[]);
 
   const handleGoogleLogin = async () => {
     setGoogleLoading(true);
     setError(null);
     try {
+      const {error:closeError}=await supabase.auth.signOut({scope:'local'});
+      if(closeError) throw Error('No se pudo cerrar la sesión anterior.');
+      localStorage.removeItem('704_user');
+      localStorage.removeItem('704_active_shift');
+      sessionStorage.clear();
       const { error } = await supabase.auth.signInWithOAuth({
         provider: 'google',
         options: {
@@ -85,8 +93,7 @@ export default function LoginPage() {
           user_metadata: { role: result.user.role, full_name: result.user.name }
         }));
         
-        document.cookie = "704_bypass_active=true; path=/; max-age=31536000; SameSite=Lax";
-        router.push(`/${result.user.role}`);
+        window.location.replace('/'+result.user.role);
       }
     } catch (err: any) {
       console.error('Login error:', err);

@@ -1,5 +1,6 @@
 'use client';
 
+import {ownsShift} from '@/lib/verified-session';
 import React, { createContext, useContext, useState, useEffect, ReactNode } from 'react';
 import { ShieldAlert, Fingerprint } from 'lucide-react';
 import { Button } from '@/components/ui/Button';
@@ -49,39 +50,23 @@ export function ShiftProvider({ children }: { children: ReactNode }) {
     if (savedTheme) setTheme(savedTheme);
 
     const savedShift = localStorage.getItem('704_active_shift');
-    if (!savedShift) return;
-
-    if (!user) {
-      // User is logged out -> Do not activate any shift
+    const reset=()=>{
       setIsShiftActive(false);
       setShiftData(null);
       setShiftId(null);
-      return;
-    }
-
+    };
+    if(!user || !savedShift){reset();return}
     try {
-      const parsed = JSON.parse(savedShift);
-      const storedUserId = parsed.data?.user_id;
-      const storedEmail = parsed.data?.operator_email;
-
-      // Only reject ownership if BOTH user_id and email explicitly belong to ANOTHER user
-      const isDifferentUser = (storedUserId && user.id && String(storedUserId) !== String(user.id)) &&
-                              (storedEmail && user.email && String(storedEmail).toLowerCase() !== String(user.email).toLowerCase());
-
-      if (isDifferentUser) {
-        console.warn('[ShiftProvider] 🧹 El turno guardado pertenece a otro usuario. Limpiando caché de turno...');
-        localStorage.removeItem('704_active_shift');
-        setIsShiftActive(false);
-        setShiftData(null);
-        setShiftId(null);
-      } else {
+      const parsed=JSON.parse(savedShift);
+      if(parsed.id && ownsShift(user,parsed.data)){
         setIsShiftActive(true);
         setShiftData(parsed.data);
         setShiftId(parsed.id);
+        return;
       }
-    } catch (e) {
-      localStorage.removeItem('704_active_shift');
-    }
+    } catch {}
+    reset();
+    localStorage.removeItem('704_active_shift');
   }, [user?.id, user?.email]);
 
   const toggleTheme = () => {

@@ -1,103 +1,41 @@
-import { createServerClient, type CookieOptions } from '@supabase/ssr'
-import { NextResponse, type NextRequest } from 'next/server'
+import {createServerClient} from '@supabase/ssr';
+import {NextResponse,type NextRequest} from 'next/server';
+import {sessionRole} from '@/lib/operator-account';
 
-// Role → allowed base paths
-const ROLE_PATHS: Record<string, string> = {
-  gerente: '/gerente',
-  operador: '/operador',
-  cliente: '/cliente',
-}
-
-export async function middleware(request: NextRequest) {
-  let response = NextResponse.next({
-    request: { headers: request.headers },
-  })
-
-  const path = request.nextUrl.pathname
-
-  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL
-  const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY
-
-  // 🛡️ TACTICAL BYPASS: Allow access if the bypass cookie is active (Master PIN sessions)
-  const isBypassActive = request.cookies.get('704_bypass_active')?.value === 'true'
-  const isProtectedPath =
-    path.startsWith('/gerente') || path.startsWith('/operador') || path.startsWith('/cliente')
-
-  if (!supabaseUrl || !supabaseAnonKey) {
-    if (!isBypassActive && isProtectedPath) {
-      return NextResponse.redirect(new URL('/login', request.url))
-    }
-    return response
-  }
-
+export async function middleware(request:NextRequest){
+  const url=process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const key=process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+  let response=NextResponse.next({request});
+  const redirect=(path:string)=>{
+    const next=NextResponse.redirect(new URL(path,request.url));
+    response.cookies.getAll().forEach(cookie=>next.cookies.set(cookie));
+    next.headers.set('Cache-Control','private, no-store');
+    return next;
+  };
+  if(!url || !key) return redirect('/login');
   try {
-    const supabase = createServerClient(supabaseUrl, supabaseAnonKey, {
-      cookies: {
-        get(name: string) {
-          return request.cookies.get(name)?.value
-        },
-        set(name: string, value: string, options: CookieOptions) {
-          request.cookies.set({ name, value, ...options })
-          response = NextResponse.next({ request: { headers: request.headers } })
-          response.cookies.set({ name, value, ...options })
-        },
-        remove(name: string, options: CookieOptions) {
-          request.cookies.set({ name, value: '', ...options })
-          response = NextResponse.next({ request: { headers: request.headers } })
-          response.cookies.set({ name, value, ...options })
-        },
-      },
-    })
-
-    let session: any = null
-    try {
-      const { data } = await supabase.auth.getSession()
-      session = data?.session || null
-    } catch (err) {
-      console.warn('Middleware Supabase session warning:', err)
-    }
-
-    // 1. No session & no bypass → redirect to login
-    if (!session && !isBypassActive && isProtectedPath) {
-      return NextResponse.redirect(new URL('/login', request.url))
-    }
-
-    // 2. If authenticated, enforce role-based access
-    if (session && isProtectedPath && !isBypassActive) {
-      const { data: userRecord } = await supabase
-        .from('users')
-        .select('role')
-        .eq('id', session.user.id)
-        .maybeSingle()
-
-      const role: string | null = userRecord?.role ?? session.user.user_metadata?.role ?? null
-
-      if (role && ROLE_PATHS[role]) {
-        const allowedPath = ROLE_PATHS[role]
-        if (!path.startsWith(allowedPath)) {
-          return NextResponse.redirect(new URL(allowedPath, request.url))
+    const db=createServerClient(url,key,{
+      cookies:{
+        getAll:()=>request.cookies.getAll(),
+        setAll(items,headers){
+          items.forEach(({name,value})=>request.cookies.set(name,value));
+          response=NextResponse.next({request});
+          items.forEach(({name,value,options})=>response.cookies.set(name,value,options));
+          for(const [name,value] of Object.entries(headers||{})) response.headers.set(name,value);
         }
-      } else {
-        return NextResponse.redirect(new URL('/login', request.url))
       }
-    }
-
-    // 3. Authenticated user trying to access login → redirect to root
-    if (session && path.startsWith('/login')) {
-      return NextResponse.redirect(new URL('/', request.url))
-    }
-  } catch (e) {
-    console.error('Middleware auth check error:', e)
+    });
+    const {data:{user},error}=await db.auth.getUser();
+    if(error || !user) return redirect('/login');
+    const role=await sessionRole(db,user);
+    if(!role) return redirect('/login');
+    if(request.nextUrl.pathname.split('/')[1]!==role) return redirect('/'+role);
+    response.headers.set('Cache-Control','private, no-store');
+    return response;
+  } catch {
+    return new NextResponse('No se pudo verificar la sesión. Volvé a intentar.',{
+      status:503,headers:{'Cache-Control':'private, no-store'}
+    });
   }
-
-  return response
 }
-
-export const config = {
-  matcher: [
-    '/gerente/:path*',
-    '/operador/:path*',
-    '/cliente/:path*',
-    '/login'
-  ]
-}
+export const config={matcher:['/gerente/:path*','/operador/:path*','/cliente/:path*']};
