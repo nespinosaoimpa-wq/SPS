@@ -120,12 +120,39 @@ export default function FichajePage() {
   const [itemConditions, setItemConditions] = useState<Record<string, string>>({});
   
   const [globalError, setGlobalError] = useState<string | null>(null);
-  const [telemetry, setTelemetry] = useState({
-    accuracy: null as number | null,
-    distanceToTarget: null as number | null,
-    syncStatus: 'online' as 'online' | 'offline' | 'pending',
-    lastPointTimestamp: null as number | null
-  });
+  const [signal, setSignal] = useState({ now: 0, connected: true });
+  useEffect(() => {
+    if (!isShiftActive) return;
+    const refresh = () => {
+      if (document.visibilityState === 'visible')
+        setSignal({ now: Date.now(), connected: navigator.onLine });
+    };
+    refresh();
+    const timer = window.setInterval(refresh, 15000);
+    document.addEventListener('visibilitychange', refresh);
+    window.addEventListener('online', refresh);
+    window.addEventListener('offline', refresh);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', refresh);
+      window.removeEventListener('online', refresh);
+      window.removeEventListener('offline', refresh);
+    };
+  }, [isShiftActive]);
+  const captured: number | null = isShiftActive ? shiftData?.gpsCapturedAt ?? null : null;
+  const fresh = captured != null && signal.now > 0 && captured <= Date.now() + 5000 && Date.now() - captured <= 90000;
+  const confirmed = fresh && shiftData?.gpsConfirmedAt === captured;
+  const syncStatus: 'online' | 'offline' | 'pending' =
+    !signal.connected ? 'offline' : confirmed ? 'online' : 'pending';
+  const telemetry = {
+    accuracy: captured ? shiftData?.location?.accuracy ?? null : null,
+    distanceToTarget: captured ? shiftData?.distanceToObjective ?? null : null,
+    syncStatus,
+    lastPointTimestamp: captured
+  };
+  const syncLabel = !isShiftActive ? 'Sin turno' : !signal.connected ? 'Sin conexión'
+    : !captured ? 'Esperando GPS' : !fresh ? 'Sin lectura reciente'
+    : confirmed ? 'GPS confirmado' : 'Envío pendiente';
   const locatingRef = React.useRef(locating);
   useEffect(() => { locatingRef.current = locating; }, [locating]);
 
@@ -574,13 +601,7 @@ export default function FichajePage() {
             setLocating(false); 
             clearTimeout(gpsTimeout);
             
-            // Update Telemetry
-            setTelemetry({
-              accuracy: pos.accuracy,
-              distanceToTarget: pos.distanceToObjective,
-              syncStatus: navigator.onLine ? 'online' : 'offline',
-              lastPointTimestamp: Date.now()
-            });
+
           }
         },
         (err: any) => {
@@ -806,6 +827,7 @@ export default function FichajePage() {
         accuracy={telemetry.accuracy ?? location?.accuracy ?? null}
         distanceToTarget={telemetry.distanceToTarget}
         syncStatus={telemetry.syncStatus}
+        syncLabel={syncLabel}
         lastPointTimestamp={telemetry.lastPointTimestamp}
         isVisible={isShiftActive}
         theme={theme as 'light' | 'dark'}
@@ -1052,7 +1074,7 @@ export default function FichajePage() {
                         telemetry.syncStatus === 'pending' ? 'bg-amber-500/10 text-amber-400' :
                         'bg-red-500/10 text-red-400'
                       )}>
-                        {telemetry.syncStatus}
+                        {syncLabel}
                       </div>
                     </div>
                   </div>

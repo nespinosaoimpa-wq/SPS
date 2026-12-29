@@ -183,12 +183,14 @@ export function ShiftProvider({ children }: { children: ReactNode }) {
   
   // BACKGROUND TRACKING Logic
   useEffect(() => {
-    if (isShiftActive && typeof window !== 'undefined') {
+    let disposed = false;
+    if (isShiftActive && shiftId && user && typeof window !== 'undefined') {
       const startTracking = async () => {
         if (trackerRef.current) return; // Already running
 
         try {
           const { GPSTracker } = await import('@/lib/gps-tracker');
+          if (disposed || trackerRef.current || shiftIdRef.current !== shiftId) return;
           // Resolve the real resource ID in priority order:
           // 1. operator_id (set when checkin passes resource_id as operator_id)
           // 2. resource_id (direct from checkin API response)
@@ -199,15 +201,17 @@ export function ShiftProvider({ children }: { children: ReactNode }) {
             shiftData?.resource_id ||
             shiftData?.id ||
             'recurso_demo';
-          trackerRef.current = new GPSTracker(
+          const tracker = new GPSTracker(
             shiftId || (shiftData as any)?.id,
             resolvedResourceId,
             async (pos) => {
+               if (disposed || shiftIdRef.current !== shiftId) return;
                const isOutside=Boolean(pos.isOutside);
                const distToObj=pos.distanceToObjective;
 
                // Notify UI for live updates
                updateShiftData({ 
+                 gpsCapturedAt: pos.timestamp,
                  location: { lat: pos.latitude, lng: pos.longitude, accuracy: pos.accuracy, speed: pos.speed },
                  isOutside: isOutside,
                  isAbandoned: isOutside,
@@ -221,30 +225,27 @@ export function ShiftProvider({ children }: { children: ReactNode }) {
               id: shiftData.objective_id
             } : undefined
           );
-          trackerRef.current.start();
+          trackerRef.current = tracker;
+          tracker.onReceipt = stamp => {
+            if (!disposed && shiftIdRef.current === shiftId && trackerRef.current === tracker)
+              updateShiftData({ gpsConfirmedAt: stamp });
+          };
+          await tracker.start();
         } catch (e) {
           console.error("[704 Tracker] Failed to start:", e);
         }
       };
       startTracking();
-    } else if (!isShiftActive && trackerRef.current) {
-       trackerRef.current.stop();
-       trackerRef.current = null;
     }
-
     return () => {
-      // Note: We don't stop the tracker on every effect cleanup (e.g. when timer changes)
-      // but only if the shift is actually ended or the component unmounts
+      disposed = true;
+      trackerRef.current?.stop();
+      trackerRef.current = null;
     };
-  }, [isShiftActive, shiftId, shiftData?.objectiveLocation]);
+  }, [isShiftActive, shiftId, user?.id, shiftData?.operator_id, shiftData?.resource_id, shiftData?.objective_id]);
 
-  // Separate effect for component unmount
   useEffect(() => {
     return () => {
-      if (trackerRef.current) {
-        trackerRef.current.stop();
-        trackerRef.current = null;
-      }
       if (manAliveTimer) clearTimeout(manAliveTimer);
     };
   }, []);

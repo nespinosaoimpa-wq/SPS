@@ -8,6 +8,7 @@ import { cn } from '@/lib/utils';
 interface DynamicIslandProps {
   accuracy: number | null;
   distanceToTarget: number | null;
+  syncLabel?: string;
   syncStatus: 'online' | 'offline' | 'pending';
   lastPointTimestamp: number | null;
   isVisible: boolean;
@@ -17,7 +18,7 @@ interface DynamicIslandProps {
 export default function DynamicIsland({
   accuracy,
   distanceToTarget,
-  syncStatus,
+  syncStatus, syncLabel,
   lastPointTimestamp,
   isVisible,
   theme = 'dark',
@@ -75,7 +76,7 @@ export default function DynamicIsland({
 
               {/* Technical Data: Monospaced */}
               <span className={cn('text-[12px] font-mono font-black tracking-tighter tabular-nums', accentColor.text)}>
-                {accuracy ? `${Math.round(accuracy)}M` : 'SEARCHING...'}
+                {accuracy ? `${Math.round(accuracy)}M` : 'BUSCANDO...'}
               </span>
 
               {/* Thin Divider */}
@@ -85,7 +86,7 @@ export default function DynamicIsland({
               <div className="flex items-center gap-1.5 opacity-60">
                 {syncStatus === 'online' ? (
                   <Wifi size={12} className="text-emerald-400" />
-                ) : (
+                ) : syncStatus === 'pending' ? <Activity size={12} className="text-amber-400" /> : (
                   <WifiOff size={12} className="text-red-400" />
                 )}
               </div>
@@ -147,10 +148,10 @@ export default function DynamicIsland({
                 <div className="flex gap-2">
                    <div className={cn(
                      "px-3 py-1 rounded-xl text-[9px] font-black uppercase tracking-wider flex items-center gap-2",
-                     syncStatus === 'online' ? "bg-emerald-500/10 text-emerald-400 border border-emerald-500/20" : "bg-red-500/10 text-red-400 border border-red-500/20"
+                     syncStatus === 'online' ? "bg-emerald-500/10 text-emerald-400 border border-emerald-500/20" : syncStatus === 'pending' ? "bg-amber-500/10 text-amber-400" : "bg-red-500/10 text-red-400 border border-red-500/20"
                    )}>
-                     {syncStatus === 'online' ? <Wifi size={10} /> : <WifiOff size={10} />}
-                     {syncStatus}
+                     {syncStatus === 'online' ? <Wifi size={10} /> : syncStatus === 'pending' ? <Activity size={10} /> : <WifiOff size={10} />}
+                     {syncLabel ?? syncStatus}
                    </div>
                    <div className="px-3 py-1 rounded-xl bg-zinc-800/50 text-zinc-500 border border-white/5 text-[9px] font-black uppercase tracking-wider flex items-center gap-2">
                      <Zap size={10} />
