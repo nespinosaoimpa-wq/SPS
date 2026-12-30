@@ -127,7 +127,9 @@ self.addEventListener('push', (event) => {
     ],
     data: {
       url: data.url || '/operador',
-      alarm_id: data.data?.alarm_id || null,
+      alarm_id: data.data?.alarm_id || data.alarm_id || null,
+      operator_id: data.data?.operator_id || data.operator_id || null,
+      objective_id: data.data?.objective_id || data.objective_id || null,
       type: isHombreVivo ? 'hombre_vivo' : (data.data?.type || 'general'),
       timestamp: Date.now()
     }

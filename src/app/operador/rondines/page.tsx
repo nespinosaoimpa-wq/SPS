@@ -1,5 +1,6 @@
 'use client';
 
+import { closePatrol } from '@/lib/close-patrol';
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { 
@@ -395,13 +396,7 @@ export default function RondinesPage() {
       // Mark round as completed with final metrics
       const finalMetrics = metricsRef.current;
       const endIso = new Date().toISOString();
-      const { error } = await supabase
-        .from('patrol_rounds')
-        .update({
-          status: 'completed',
-          ended_at: endIso,
-          round_end: endIso,
-          // Store summary metrics if columns exist (graceful — won't fail if they don't)
+      await closePatrol(supabase, activeRound.id, endIso, {
           ...(finalMetrics.distanceMeters > 0 ? {
             distance_meters: Math.round(finalMetrics.distanceMeters),
             avg_speed: Math.round(finalMetrics.avgSpeedKmh * 10) / 10,
@@ -414,15 +409,7 @@ export default function RondinesPage() {
               finalized_at: endIso
             }
           } : {})
-        })
-        .eq('id', activeRound.id);
-
-      if (error) {
-        // Fallback: update status and timestamp columns
-        await supabase.from('patrol_rounds')
-          .update({ status: 'completed', ended_at: endIso, round_end: endIso })
-          .eq('id', activeRound.id);
-      }
+      });
 
       // Log entry in guard_book_entries for Manager Visibility
       try {

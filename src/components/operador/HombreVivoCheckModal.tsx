@@ -8,6 +8,7 @@ import { playAlertTone, startCrazyHombreVivoAlarm, stopCrazyHombreVivoAlarm } fr
 import { Button } from '@/components/ui/Button';
 import { useAuth } from '@/components/providers/AuthProvider';
 
+import { matchesPresenceRequest } from '@/lib/presence-target';
 import { useShift } from '@/components/providers/ShiftProvider';
 
 interface HombreVivoCheckModalProps {
@@ -79,61 +80,28 @@ export default function HombreVivoCheckModal({
     fetchUserResource();
   }, [user?.id, user?.email]);
 
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      if (timerRef.current) clearInterval(timerRef.current);
+      stopCrazyHombreVivoAlarm();
+    };
+  }, []);
+
   const isTargetOperator = useCallback((alarm: any) => {
-    if (!alarm) return false;
-    const targetId = alarm?.operator_id || alarm?.resource_id;
-
-    // If no target ID specified in alarm or target is 'all', it's for all active operators
-    if (!targetId || targetId === 'all') return true;
-
-    const myIds = new Set<string>();
-    if (operatorId) myIds.add(String(operatorId));
-    if (user?.id) myIds.add(String(user.id));
-    if (user?.email) myIds.add(String(user.email).toLowerCase());
-    if (shiftData?.operator_id) myIds.add(String(shiftData.operator_id));
-    if (shiftData?.resource_id) myIds.add(String(shiftData.resource_id));
-
-    if (userResourceRef.current) {
-      const r = userResourceRef.current;
-      if (r.id) myIds.add(String(r.id));
-      if (r.user_id) myIds.add(String(r.user_id));
-      if (r.profile_id) myIds.add(String(r.profile_id));
-      if (r.assigned_to) myIds.add(String(r.assigned_to));
-      if (r.email) myIds.add(String(r.email).toLowerCase());
-    }
-
-    const targetStr = String(targetId).toLowerCase();
-
-    for (const myId of Array.from(myIds)) {
-      if (myId.toLowerCase() === targetStr) return true;
-    }
-
-    // Name matching fallback
-    if (alarm?.operator_name && userResourceRef.current?.name) {
-      const alarmName = alarm.operator_name.toLowerCase().trim();
-      const myName = userResourceRef.current.name.toLowerCase().trim();
-      if (alarmName.includes(myName) || myName.includes(alarmName)) {
-        return true;
-      }
-    }
-
-    // Email matching fallback
-    if (alarm?.operator_email && user?.email) {
-      if (alarm.operator_email.toLowerCase().trim() === user.email.toLowerCase().trim()) {
-        return true;
-      }
-    }
-
-    // Objective matching fallback
-    if (objectiveId && alarm?.objective_id && String(alarm.objective_id) === String(objectiveId)) {
-      return true;
-    }
-
-    return false;
-  }, [operatorId, user?.id, user?.email, objectiveId, shiftData]);
+    const r = userResourceRef.current;
+    return mounted.current && matchesPresenceRequest(alarm, Boolean(isShiftActive),
+      objectiveId || shiftData?.objective_id, [
+        operatorId, user?.id, user?.email, shiftData?.operator_id, shiftData?.resource_id,
+        r?.id, r?.user_id, r?.profile_id, r?.assigned_to, r?.email
+      ]);
+  }, [operatorId, user?.id, user?.email, objectiveId, isShiftActive,
+      shiftData?.operator_id, shiftData?.resource_id, shiftData?.objective_id]);
 
   const triggerCheckModal = useCallback((alarm: any) => {
-    if (!alarm) return;
+    if (!mounted.current || !alarm) return;
     // Prevent duplicate triggers or re-triggering already answered alarms
     if (alarm?.id && answeredAlarmIdsRef.current.has(alarm.id)) return;
     if (alarm?.id && lastSeenAlarmRef.current === alarm.id) return;
@@ -169,7 +137,8 @@ export default function HombreVivoCheckModal({
       if (data?.type === 'PUSH_RECEIVED' || data?.type === 'NOTIFICATION_CLICKED') {
         console.log('[HombreVivo] 🔔 Service Worker Push Message recibido:', data);
         const payload = data.payload || {};
-        if (isTargetOperator(payload)) {
+        if (!isTargetOperator(payload)) return;
+        {
           triggerCheckModal({
             id: payload.alarm_id || 'push-' + Date.now(),
             operator_id: payload.operator_id || operatorId,
@@ -246,7 +215,7 @@ export default function HombreVivoCheckModal({
         const { data: alarmsData } = await supabase
           .from('alarms')
           .select('*')
-          .or('alarm_type.eq.hombre_vivo_solicitud,alarm_type.eq.hombre_vivo,alarm_type.eq.hombre_vivo_sin_respuesta')
+          .or('alarm_type.eq.hombre_vivo_solicitud,alarm_type.eq.hombre_vivo')
           .eq('status', 'active')
           .gte('created_at', tenMinutesAgo)
           .order('created_at', { ascending: false })
