@@ -1,5 +1,6 @@
 'use client';
 
+import { closePatrol } from '@/lib/close-patrol';
 import React, { useState, useEffect } from 'react';
 import { 
   MapPin, LogIn, LogOut, Navigation, 
@@ -722,7 +723,7 @@ export default function FichajePage() {
         }
       } else {
         // End Round
-        await supabase.from('patrol_rounds').update({ end_at: new Date().toISOString() }).eq('id', shiftData.activeRoundId);
+        await closePatrol(supabase, shiftData.activeRoundId, new Date().toISOString());
         updateShiftData({ activeRoundId: null });
         setHighFrequencyMode(false);
       }

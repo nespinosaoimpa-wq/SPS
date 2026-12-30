@@ -138,12 +138,15 @@ export default function OperadorLayout({
         location={(shiftData as any)?.location}
       />
 
-      <HombreVivoCheckModal
-        operatorId={user?.id}
-        objectiveId={(shiftData as any)?.objective_id}
-        location={(shiftData as any)?.location}
-        isShiftActive={isShiftActive}
-      />
+      {isShiftActive && user?.id && (
+        <HombreVivoCheckModal
+          key={JSON.stringify([user.id, shiftData?.operator_id, shiftData?.objective_id, shiftData?.checkin_time])}
+          operatorId={user.id}
+          objectiveId={shiftData?.objective_id}
+          location={shiftData?.location}
+          isShiftActive={isShiftActive}
+        />
+      )}
 
       {/* Operator Bottom Navigation */}
       <nav className={cn(
