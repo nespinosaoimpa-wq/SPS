@@ -98,8 +98,15 @@ export class GPSTracker {
 
   // Sprint 3: Reliability State
   private currentBackoffMs = 5000;
-  private keepaliveTimerId: ReturnType<typeof setInterval> | null = null;
-  private fallbackVideoEl: HTMLVideoElement | null = null;
+  private watchVersion=0;
+  private lastFix=0;
+  private lastWatch=0;
+  private denied=false;
+  private lockPending=false;
+  private syncTimer?:ReturnType<typeof setTimeout>;
+  private lastUiStamp=0;
+  private latestPending=0;
+  private onPageShow=()=>this.resume();
   private boundVisibilityHandler: () => void;
   private boundOnlineHandler: () => void;
 
@@ -189,115 +196,112 @@ export class GPSTracker {
     if (this.isRunning) return;
     this.isRunning = true;
 
-    // 1. Acquire Wake Lock & Setup Reliability Listeners
-    await this.acquireWakeLock();
-    this.setupVideoFallback();
-
-    if (typeof document !== 'undefined') {
-      document.addEventListener('visibilitychange', this.boundVisibilityHandler);
+    if(typeof document!=='undefined')document.addEventListener('visibilitychange',this.boundVisibilityHandler);
+    if(typeof window!=='undefined'){
+      window.addEventListener('online',this.boundOnlineHandler);
+      window.addEventListener('pageshow',this.onPageShow);
     }
-    if (typeof window !== 'undefined') {
-      window.addEventListener('online', this.boundOnlineHandler);
+    if(this.visible()){
+      void this.acquireWakeLock();
+      this.openWatch();
     }
-
-    // 1.b SW Keepalive Heartbeat
-    this.startKeepaliveHeartbeat();
-
-    // 2. Start Main Thread Tracking
-    if (!navigator.geolocation) {
-        this.onError({ code: 0, message: 'Geolocation not supported' });
-        return;
-    }
-
-    console.log('[704 GPS] Starting watchPosition (high accuracy)...');
-    this.watchId = navigator.geolocation.watchPosition(
-      (pos) => this.handlePosition(pos),
-      (err) => this.handleWatchError(err),
-      { enableHighAccuracy: true, maximumAge: 0, timeout: 20000 }
-    );
-
-    // 3. Start Sync Monitor
     this.startSyncLoop();
   }
 
-  private handleWatchError(err: any) {
-    console.warn('[704 GPS] watchPosition error:', err.message, 'Code:', err.code);
-    
-    // Check if it is a TIMEOUT error (Code 3)
-    if (err.code === 3 && this.isRunning) {
-      console.log('[704 GPS] Timeout on high accuracy, retrying with relaxed options...');
-      
-      if (this.watchId !== null) {
-        navigator.geolocation.clearWatch(this.watchId);
-        this.watchId = null;
-      }
+  private visible(){
+    return typeof document==='undefined'||document.visibilityState==='visible';
+  }
 
-      this.watchId = navigator.geolocation.watchPosition(
-        (pos) => {
-          console.log('[704 GPS] Position acquired via relaxed fallback');
-          this.handlePosition(pos);
-        },
-        (fallbackErr) => {
-          console.error('[704 GPS] Relaxed fallback watch error:', fallbackErr.message);
-          this.onError({ code: fallbackErr.code, message: fallbackErr.message });
-        },
-        { enableHighAccuracy: false, maximumAge: 10000, timeout: 30000 }
-      );
+  private interruptWarning(){
+    // La espera sin señal no confirma una primera salida.
+    if(!this.alertTriggered){
+      this.gracePeriodStart=null;
+      this.isCurrentlyOutside=false;
+    }
+  }
+
+  private clearWatch(){
+    this.watchVersion++;
+    if(this.watchId!==null)navigator.geolocation?.clearWatch(this.watchId);
+    this.watchId=null;
+  }
+
+  private openWatch(relaxed=false){
+    if(!this.isRunning||!this.visible()||this.denied)return;
+    this.clearWatch();
+    this.lastWatch=Date.now();
+    const version=this.watchVersion;
+    const current=()=>this.isRunning&&version===this.watchVersion&&this.visible();
+    if(!navigator.geolocation){
+      this.onError({code:0,message:'GPS no disponible'});
       return;
     }
-
-    this.onError({ code: err.code, message: err.message });
-  }
-
-  private async acquireWakeLock() {
-    if ('wakeLock' in navigator && this.isRunning) {
-      try {
-        this.wakeLock = await (navigator as any).wakeLock.request('screen');
-        console.log('[704 GPS] Wake Lock active');
-      } catch (err) {
-        console.warn('[704 GPS] Wake Lock failed (expected in background)');
-      }
+    try{
+      this.watchId=navigator.geolocation.watchPosition(
+        p=>{
+          // Una lectura anterior a esta sesión no acredita la ubicación al volver.
+          if(current() && p.timestamp >= this.lastWatch) this.handlePosition(p);
+        },
+        err=>{
+          if(!current())return;
+          this.interruptWarning();
+          if(err.code===1){this.denied=true;this.clearWatch()}
+          if(err.code===3&&!relaxed){this.openWatch(true);return}
+          this.onError({code:err.code,message:err.message});
+        },
+        {enableHighAccuracy:!relaxed,maximumAge:0,timeout:relaxed?30000:20000}
+      );
+    }catch{
+      this.onError({code:0,message:'No se pudo iniciar el GPS'});
     }
   }
 
-  private handleVisibilityChange() {
-    if (document.visibilityState === 'visible' && this.isRunning) {
-      console.log('[704 GPS] App became visible, re-acquiring Wake Lock...');
-      this.acquireWakeLock();
+  private async acquireWakeLock(){
+    if(!this.isRunning||!this.visible()||!('wakeLock' in navigator)||this.lockPending||
+       (this.wakeLock&&!this.wakeLock.released))return;
+    this.lockPending=true;
+    try{
+      const lock=await (navigator as any).wakeLock.request('screen');
+      if(this.isRunning&&this.visible())this.wakeLock=lock;
+      else await lock.release();
+    }catch{ /* El GPS puede continuar con la pantalla activa. */ }
+    finally{this.lockPending=false}
+  }
+
+  private handleVisibilityChange(){
+    if(!this.isRunning)return;
+    if(this.visible())this.resume();
+    else{
+      this.interruptWarning();
+      this.clearWatch();
+      if(this.traceBuffer.length)void this.flushTraceBuffer();
     }
   }
 
-  private handleOnline() {
-    console.log('[704 GPS] Network connection restored, resetting backoff and flushing...');
-    this.currentBackoffMs = 5000;
-    this.flushTraceBuffer();
-    this.syncPendingPoints();
+  private resume(){
+    if(!this.isRunning||!this.visible())return;
+    void this.acquireWakeLock();
+    if(this.denied && navigator.permissions){
+      void navigator.permissions.query({name:'geolocation'}).then(result=>{
+        if(this.isRunning&&this.visible()&&this.denied&&result.state==='granted'){
+          this.denied=false;
+          this.openWatch();
+        }
+      }).catch(()=>{});
+    }
+    if(this.watchId===null||Date.now()-Math.max(this.lastWatch,this.lastFix)>90000){
+      this.interruptWarning();
+      this.openWatch();
+    }
+    if(navigator.onLine)void this.syncPendingPoints();
   }
 
-  private setupVideoFallback() {
-    if (typeof document === 'undefined') return;
-    // 1x1 invisible muted video loop to prevent OS process suspension
-    const video = document.createElement('video');
-    video.setAttribute('loop', 'true');
-    video.setAttribute('muted', 'true');
-    video.setAttribute('playsinline', 'true');
-    video.style.display = 'none';
-    // Tiny valid video data URI
-    video.src = 'data:video/mp4;base64,AAAAHGZ0eXBpc29tAAACAGlzb21pc28ybXA0MQAAAAhmcmVlAAAAG21kYXQAAAHkAAAABuBvXgD/AAAAEAAAADAAAAD///AAhAAABwBwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAACR0cmFmAAAAHHRmaGQAAAABAAAAAQAAAAAAAAAAAAAAAPAAAAAkdHJ1bgEAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAOAAAAAIAAAAAA==';
-    document.body.appendChild(video);
-    
-    // Attempt play (may fail without user interaction, but we catch it)
-    video.play().catch(() => console.warn('[704 GPS] Video fallback autoplay prevented'));
-    this.fallbackVideoEl = video;
-  }
-
-  private startKeepaliveHeartbeat() {
-    if (this.keepaliveTimerId) clearInterval(this.keepaliveTimerId);
-    this.keepaliveTimerId = setInterval(() => {
-      if (this.isRunning && navigator.serviceWorker && navigator.serviceWorker.controller) {
-        navigator.serviceWorker.controller.postMessage({ type: 'KEEPALIVE' });
-      }
-    }, 60000); // Every 60 seconds
+  private handleOnline(){
+    if(!this.isRunning)return;
+    this.currentBackoffMs=5000;
+    if(this.traceBuffer.length)void this.flushTraceBuffer();
+    if(this.visible())this.resume();
+    else void this.syncPendingPoints();
   }
 
   private handlePosition(pos: GeolocationPosition) {
@@ -306,7 +310,11 @@ export class GPSTracker {
     const lat = pos.coords.latitude;
     const lng = pos.coords.longitude;
 
-    if(!this.isRunning || !validCoords(lat,lng))return;
+    if(!this.isRunning||!this.visible()||!validCoords(lat,lng)||!Number.isFinite(pos.timestamp)||
+       pos.timestamp<=this.lastFix||pos.timestamp<now-30000||pos.timestamp>now+5000||
+       !Number.isFinite(pos.coords.accuracy)||pos.coords.accuracy<=0)return;
+    if(this.lastFix&&pos.timestamp-this.lastFix>90000)this.interruptWarning();
+    this.lastFix=pos.timestamp;
     if(this.objectiveId&&!validSite(this.objectiveLocation,this.geofenceRadius)){
       void this.fetchDynamicGeofenceData();
     }
@@ -361,7 +369,8 @@ export class GPSTracker {
     const currentInterval = isStationary ? STATIONARY_INTERVAL : NORMAL_INTERVAL;
 
     // 3. Geofence Logic with Indoor Accuracy Tolerance & Grace Period
-    if (this.objectiveLocation && this.geofenceRadius && validSite(this.objectiveLocation,this.geofenceRadius)) {
+    if (this.shiftId!=='pending_validation' && this.shiftId!=='invalid_shift' &&
+        this.objectiveLocation && this.geofenceRadius && validSite(this.objectiveLocation,this.geofenceRadius)) {
       const distance = calculateDistance(lat, lng, this.objectiveLocation.lat, this.objectiveLocation.lng);
       const accuracy = pos.coords.accuracy || 0;
       
@@ -467,41 +476,20 @@ export class GPSTracker {
   }
 
   async stop() {
-    this.isRunning = false;
-    if (this.watchId !== null) {
-      navigator.geolocation.clearWatch(this.watchId);
-      this.watchId = null;
+    this.isRunning=false;
+    this.clearWatch();
+    if(this.syncTimer!==undefined)clearTimeout(this.syncTimer);
+    if(typeof document!=='undefined')document.removeEventListener('visibilitychange',this.boundVisibilityHandler);
+    if(typeof window!=='undefined'){
+      window.removeEventListener('online',this.boundOnlineHandler);
+      window.removeEventListener('pageshow',this.onPageShow);
     }
-
-    if (this.wakeLock) {
-      try {
-        await this.wakeLock.release();
-      } catch (e) {}
-      this.wakeLock = null;
-    }
-
-    // Sprint 3: Cleanup listeners and timers
-    if (typeof document !== 'undefined') {
-      document.removeEventListener('visibilitychange', this.boundVisibilityHandler);
-    }
-    if (typeof window !== 'undefined') {
-      window.removeEventListener('online', this.boundOnlineHandler);
-    }
-    if (this.keepaliveTimerId) {
-      clearInterval(this.keepaliveTimerId);
-      this.keepaliveTimerId = null;
-    }
-    if (this.fallbackVideoEl) {
-      this.fallbackVideoEl.pause();
-      this.fallbackVideoEl.remove();
-      this.fallbackVideoEl = null;
-    }
-
+    const lock=this.wakeLock;
+    this.wakeLock=null;
+    if(lock)void lock.release().catch(()=>{});
     // Flush any remaining trace buffer
     await this.flushTraceBuffer();
     this.stopFlushTimer();
-
-    await this.syncPendingPoints();
   }
 
   private handleGeofenceWarning(data: any) {
@@ -583,14 +571,24 @@ export class GPSTracker {
       status: 'pending'
     };
 
+    if(this.shiftId==='pending_validation'||this.shiftId==='invalid_shift'){
+      if(this.isRunning)this.onUpdate(data);
+      return;
+    }
+    if(!this.isRunning||data.timestamp<=this.lastUiStamp)return;
+    this.lastUiStamp=data.timestamp;
+    this.onUpdate({...data,syncStatus:navigator.onLine?'pending':'offline'});
     try {
-      const id = await db.gps_points.add(point);
-      if (navigator.onLine) {
-        await this.sendStoredPoint(id);
-      }
-      if(this.isRunning) this.onUpdate(data);
-    } catch (e) {}
+      const id=await db.gps_points.add(point);
+      if(!this.isRunning||!id)return;
+      if(data.timestamp===this.lastUiStamp)this.latestPending=id;
+      if(navigator.onLine)await this.sendStoredPoint(id);
+    }catch{
+      if(this.isRunning)this.onError({code:0,message:'No se pudo guardar el punto localmente.'});
+    }
   }
+
+  public onReceipt?: (timestamp:number)=>void;
 
   // Evitar envíos simultáneos desde el alta, la reconexión y el temporizador.
   private static sending=new Set<number>();
@@ -604,6 +602,8 @@ export class GPSTracker {
         const pointId=await this.transmitToServer(row);
         if(pointId){
           await db.gps_points.update(id,{status:'synced',pointId});
+          if(this.isRunning&&this.latestPending===id&&row.timestamp===this.lastUiStamp)
+            this.onReceipt?.(row.timestamp);
         }else{
           const error_count=(row.error_count||0)+1;
           const delay=error_count===1?0:Math.min(300000,15000*2**Math.min(5,error_count-2));
@@ -619,6 +619,7 @@ export class GPSTracker {
     try {
       if(!this.isRunning||point.shift_id!==this.shiftId||point.operator_id!==this.operatorId)return false;
       const response = await fetch('/api/tracking/update', {
+        signal:AbortSignal.timeout?.(15000),
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -643,12 +644,17 @@ export class GPSTracker {
   }
 
   private startSyncLoop() {
-    const loop = async () => {
+    const loop = () => {
       if (!this.isRunning) return;
-      if (navigator.onLine && !this.isSyncing) {
-        await this.syncPendingPoints();
+      if(this.visible()&&!this.denied&&Date.now()-Math.max(this.lastWatch,this.lastFix)>90000){
+        this.interruptWarning();
+        this.openWatch();
       }
-      setTimeout(loop, 15000);
+      if (navigator.onLine && !this.isSyncing) {
+        // La cola se protege con isSyncing. El control del GPS no debe esperar a la red.
+        void this.syncPendingPoints();
+      }
+      if(this.isRunning)this.syncTimer=setTimeout(loop,15000);
     };
     loop();
   }
