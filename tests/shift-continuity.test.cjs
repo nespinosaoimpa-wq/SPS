@@ -1,0 +1,69 @@
+const {test}=require('node:test');
+const assert=require('node:assert/strict');
+const ts=require('typescript'),fs=require('node:fs');
+function lib(path,deps={}){
+ const out={};
+ const js=ts.transpileModule(fs.readFileSync('src/lib/'+path+'.ts','utf8'),
+  {compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;
+ new Function('exports','require',js)(out,key=>deps[key]);
+ return out;
+}
+const {interruptPatrol}=lib('checkout-patrol'),{recoverShift}=lib('recover-shift');
+const shift={id:'turno',operator_id:'recurso',objective_id:'sitio',checkin_time:'2026-12-31T08:00:00Z'};
+const round={id:'r',resource_id:'recurso',operator_id:'recurso'};
+const end='2026-12-31T12:00:00Z';
+function mock(...results){
+ const writes=[],calls=[];
+ return {writes,calls,from(table){
+   const result=results.shift();
+   const q={then(resolve){resolve(result)},update(fields){writes.push([table,fields]);return q}};
+   for(const method of ['select','eq','is','gte','lte','or','in','order','limit','abortSignal','maybeSingle'])
+     q[method]=(...args)=>{calls.push([table,method,...args]);return q};
+   return q;
+ }};
+}
+test('Interrumpir sin acreditar cumplimiento y sin editar trazas',async()=>{
+ const db=mock({data:[round]},{data:[{}]},{data:[]},{data:{id:'r',status:'interrupted',end_at:end}});
+ assert.equal(await interruptPatrol(db,shift,end),'interrupted');
+ assert.deepEqual(db.writes,[['patrol_rounds',{status:'interrupted',ended_at:end,end_at:end,round_end:end}]]);
+ assert.ok(db.calls.some(x=>x[2]==='shift_id'&&x[3]===shift.id));
+ assert.ok(db.calls.some(x=>x[2]==='created_at'&&x[3]===shift.checkin_time));
+});
+for(const [name,rows,matched,others] of [
+ ['sin rastro',[round],[],[]],['otra guardia',[round],[{}],[{}]],['varias rondas',[round,round]],
+ ['otro operador',[{...round,operator_id:'otro'}]],['error de lectura',null],['sin ronda',[]]
+]) test('Sin escrituras ante '+name,async()=>{
+ const db=mock({data:rows},{data:matched},{data:others});
+ assert.equal(await interruptPatrol(db,shift,end),rows?.length===0?'none':'review');
+ assert.equal(db.writes.length,0);
+});
+test('Cierre manual simultáneo no se informa como interrupción',async()=>{
+ const db=mock({data:[round]},{data:[{}]},{data:[]},{data:null});
+ assert.equal(await interruptPatrol(db,shift,end),'review');
+ assert.ok(db.calls.some(x=>x[2]==='status'&&x[3]==='active'));
+});
+test('Recuperar solo el turno sin salida y respetar su radio',async()=>{
+ const db=mock({data:[{id:'recurso'}]},{data:{...shift,objectives:{geofence_radius_meters:37,latitude:-31,longitude:-60}}});
+ const result=await recoverShift(db,{id:'id',email:'test@example.invalid'});
+ assert.equal(result.data.geofenceRadius,37);
+ assert.ok(db.calls.some(x=>x[1]==='is'&&x[2]==='checkout_time'&&x[3]===null));
+ assert.ok(db.calls.some(x=>x[2]==='operator_id'&&x[3].includes('recurso')));
+ assert.doesNotMatch(JSON.stringify(db.calls),/user_id|geofence_radius,/);
+});
+test('Ignorar turno ajeno',async()=>{
+ assert.equal(await recoverShift(mock({data:shift}),{id:'otro'}),null);
+});
+test('Al volver solo aceptar una lectura fresca y evitar ráfagas',()=>{
+ const {GPSTracker}=lib('gps-tracker',{'./geofence-center':lib('geofence-center'),'./db':{}});
+ const t=new GPSTracker('turno1','recurso',()=>{},()=>{});
+ t.isRunning=true;t.resume=()=>{};
+ const sent=[];t.handleLocationUpdate=p=>sent.push(p);
+ const now=Date.now();
+ t.lastUpdateTs=now-15000;
+ t.handleVisibilityChange();
+ const fix=timestamp=>t.handlePosition({timestamp,coords:{latitude:-31,longitude:-60,accuracy:10}});
+ fix(now-40000);assert.equal(sent.length,0);
+ fix(now);assert.equal(sent.length,1);
+ t.handleVisibilityChange();fix(now+5);assert.equal(sent.length,1);
+ assert.equal(sent[0].isOutside,false);
+});

@@ -13,6 +13,7 @@ import { cn } from '@/lib/utils';
 import Link from 'next/link';
 import dynamic from 'next/dynamic';
 
+import { recoverShift } from '@/lib/recover-shift';
 import { useShift } from '@/components/providers/ShiftProvider';
 import { useAuth } from '@/components/providers/AuthProvider';
 import { supabase } from '@/lib/supabase';
@@ -267,7 +268,7 @@ export default function FichajePage() {
         operator_id: data.resource_id || OPERATOR_ID, 
         objective_id: assignedObjective?.id,
         objectiveLocation: objLoc,
-        geofenceRadius: data.geofenceRadius || assignedObjective?.geofence_radius || 100,
+        geofenceRadius: data.geofenceRadius || assignedObjective?.geofence_radius_meters,
         objective_name: assignedObjective?.name,
         avatar_url: avatarUrl // Include avatar
       }, serverShiftId);
@@ -393,55 +394,15 @@ export default function FichajePage() {
   }, [user]);
 
   useEffect(() => {
-    const checkActiveShift = async () => {
-      if (!user) return;
-      try {
-        const candidateIds = new Set<string>();
-        if (user.id) candidateIds.add(String(user.id));
-        if (user.email) candidateIds.add(String(user.email).toLowerCase());
-
-        const { data: resData } = await supabase
-          .from('resources')
-          .select('id, user_id, profile_id, assigned_to, email')
-          .or(`id.eq.${user.id},assigned_to.eq.${user.id},user_id.eq.${user.id},profile_id.eq.${user.id}${user.email ? `,email.eq.${user.email}` : ''}`);
-
-        if (resData && resData.length > 0) {
-          resData.forEach((r: any) => {
-            if (r.id) candidateIds.add(String(r.id));
-            if (r.user_id) candidateIds.add(String(r.user_id));
-            if (r.profile_id) candidateIds.add(String(r.profile_id));
-            if (r.assigned_to) candidateIds.add(String(r.assigned_to));
-            if (r.email) candidateIds.add(String(r.email).toLowerCase());
-          });
-        }
-
-        const { data: activeShifts, error } = await supabase
-          .from('guard_shifts')
-          .select('*')
-          .in('status', ['activo', 'active'])
-          .order('created_at', { ascending: false });
-
-        const activeShift = (activeShifts || []).find((s: any) => 
-          Array.from(candidateIds).some(cid => cid === String(s.operator_id) || cid.toLowerCase() === String(s.operator_id).toLowerCase())
-        );
-
-        if (activeShift && !error) {
-          const realStartTime = activeShift.checkin_time ? new Date(activeShift.checkin_time) : new Date();
-          startShift({
-            time: realStartTime,
-            startTime: realStartTime,
-            location: { lat: activeShift.checkin_latitude, lng: activeShift.checkin_longitude },
-            operator_id: activeShift.operator_id,
-            objective_id: activeShift.objective_id
-          }, activeShift.id);
-        }
-      } catch (e) {
-        console.error("Error checking active shift:", e);
-      }
-    };
-
-    checkActiveShift();
-  }, [user]);
+    if (!user || isShiftActive) return;
+    let cancelled = false;
+    recoverShift(supabase,user).then(recovered => {
+      if (!cancelled && recovered) startShift(recovered.data,recovered.id);
+    }).catch(() => {
+      if (!cancelled) console.warn('[704] No se pudo recuperar el turno');
+    });
+    return () => { cancelled = true; };
+  }, [user?.id, user?.email, isShiftActive]);
 
   // Passive location sync for UI
   useEffect(() => {
@@ -536,6 +497,9 @@ export default function FichajePage() {
         });
         
         if (!res.ok) throw new Error('Error al finalizar turno');
+        const result = await res.json().catch(() => null);
+        if (result?.patrolClosure === 'review')
+          alert('Salida registrada. El rondín quedó pendiente de revisión. No repitas el fichaje.');
       } catch (e: any) {
         console.error("Checkout error:", e);
         alert(e.message || "Error al finalizar turno.");
@@ -711,8 +675,9 @@ export default function FichajePage() {
       if (!shiftData?.activeRoundId) {
         // Start Round
         const { data, error } = await supabase.from('patrol_rounds').insert({
-          resource_id: OPERATOR_ID,
-          objective_id: assignedObjective?.id
+          resource_id: shiftData?.operator_id || OPERATOR_ID,
+          operator_id: shiftData?.operator_id || OPERATOR_ID,
+          objective_id: shiftData?.objective_id || assignedObjective?.id
         }).select().single();
         
         if (!error && data) {

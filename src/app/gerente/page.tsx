@@ -277,6 +277,12 @@ export default function AdminDashboard() {
     return finalResults;
   }, [enrichedObjectives, searchQuery, selectedObjective]);
 
+  const longShifts = (data.activeShifts || []).filter((s: any) =>
+    !s.checkout_time && ['activo','active'].includes(s.status) &&
+    Date.now() - Date.parse(s.checkin_time) >= 86400000);
+  const longSites = Array.from(new Set(longShifts.map((s: any) =>
+    data.objectives.find((o: any) => o.id === s.objective_id)?.name || 'Sin objetivo'))).join(', ');
+
   const activeGuards = useMemo(() => {
     return (data.resources || []).map((r: any) => {
       const activeShift = (data.activeShifts || []).find((s: any) => s.operator_id === r.id);
@@ -1036,6 +1042,11 @@ export default function AdminDashboard() {
       {/* ====== MAP AREA ====== */}
       <div className="flex-1 relative flex flex-col">
 
+        {longShifts.length > 0 && !isAddingPoint && (
+          <div role="status" className="relative z-10 bg-amber-100 text-amber-950 text-xs px-3 py-2">
+            Turnos abiertos hace 24 h o más ({longShifts.length}) · {longSites}. Verificá el relevo y la salida.
+          </div>
+        )}
         {/* Picker mode instruction */}
         {isAddingPoint && !lastClickedCoords && (
           <div className="absolute top-4 left-1/2 -translate-x-1/2 z-[45] pointer-events-none">

@@ -80,6 +80,7 @@ export class GPSTracker {
   
   // Adaptive sampling state
   private lastUpdateTs = 0;
+  private resumed = false;
   private stationaryStartTime: number | null = null;
   private lastTransmittedPos: { lat: number; lng: number } | null = null;
 
@@ -270,7 +271,7 @@ export class GPSTracker {
 
   private handleVisibilityChange(){
     if(!this.isRunning)return;
-    if(this.visible())this.resume();
+    if(this.visible()){ this.resumed = true; this.resume(); }
     else{
       this.interruptWarning();
       this.clearWatch();
@@ -401,7 +402,9 @@ export class GPSTracker {
     }
 
     // 4. Throttle Updates for standard transmission
-    if (now - this.lastUpdateTs >= currentInterval) {
+    // Al volver, enviar la primera posición fresca sin repetir lecturas por cambios rápidos de pestaña.
+    if (now - this.lastUpdateTs >= (this.resumed ? 10000 : currentInterval)) {
+      this.resumed = false;
       this.lastUpdateTs = now;
       this.lastTransmittedPos = { lat, lng };
       
