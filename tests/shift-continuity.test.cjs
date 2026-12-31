@@ -24,7 +24,7 @@ function mock(...results){
 }
 test('Interrumpir sin acreditar cumplimiento y sin editar trazas',async()=>{
  const db=mock({data:[round]},{data:[{}]},{data:[]},{data:{id:'r',status:'interrupted',end_at:end}});
- assert.equal(await interruptPatrol(db,shift,end),'interrupted');
+ assert.equal(await interruptPatrol(db,shift,end,true),'interrupted');
  assert.deepEqual(db.writes,[['patrol_rounds',{status:'interrupted',ended_at:end,end_at:end,round_end:end}]]);
  assert.ok(db.calls.some(x=>x[2]==='shift_id'&&x[3]===shift.id));
  assert.ok(db.calls.some(x=>x[2]==='created_at'&&x[3]===shift.checkin_time));
@@ -34,12 +34,12 @@ for(const [name,rows,matched,others] of [
  ['otro operador',[{...round,operator_id:'otro'}]],['error de lectura',null],['sin ronda',[]]
 ]) test('Sin escrituras ante '+name,async()=>{
  const db=mock({data:rows},{data:matched},{data:others});
- assert.equal(await interruptPatrol(db,shift,end),rows?.length===0?'none':'review');
+ assert.equal(await interruptPatrol(db,shift,end,true),rows?.length===0?'none':'review');
  assert.equal(db.writes.length,0);
 });
 test('Cierre manual simultáneo no se informa como interrupción',async()=>{
  const db=mock({data:[round]},{data:[{}]},{data:[]},{data:null});
- assert.equal(await interruptPatrol(db,shift,end),'review');
+ assert.equal(await interruptPatrol(db,shift,end,true),'review');
  assert.ok(db.calls.some(x=>x[2]==='status'&&x[3]==='active'));
 });
 test('Recuperar solo el turno sin salida y respetar su radio',async()=>{
@@ -66,4 +66,10 @@ test('Al volver solo aceptar una lectura fresca y evitar ráfagas',()=>{
  fix(now);assert.equal(sent.length,1);
  t.handleVisibilityChange();fix(now+5);assert.equal(sent.length,1);
  assert.equal(sent[0].isOutside,false);
+});
+
+test('Por defecto, incluso una ronda vinculada queda para revisión sin modificar evidencia',async()=>{
+ const db=mock({data:[round]},{data:[{}]},{data:[]});
+ assert.equal(await interruptPatrol(db,shift,end),'review');
+ assert.equal(db.writes.length,0);
 });

@@ -3,7 +3,7 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 type Shift = {id:string; operator_id:string; objective_id:string; checkin_time:string};
 
 // Solo al confirmar una salida nueva. Conservar los puntos y distinguir interrupción de cumplimiento.
-export async function interruptPatrol(db:SupabaseClient, shift:Shift, end:string) {
+export async function interruptPatrol(db:SupabaseClient, shift:Shift, end:string, allowInterruption = false) {
   if (!shift.id || !shift.operator_id || !shift.objective_id ||
       !(Date.parse(shift.checkin_time) <= Date.parse(end))) return 'review';
   const signal = AbortSignal.timeout(3500);
@@ -27,6 +27,8 @@ export async function interruptPatrol(db:SupabaseClient, shift:Shift, end:string
       .or('shift_id.is.null,shift_id.neq.'+shift.id).limit(1).abortSignal(signal)
   ]);
   if (match.error || other.error || !match.data?.length || other.data?.length !== 0) return 'review';
+  // Mantener revisión manual hasta validar el estado en todos los informes.
+  if (!allowInterruption) return 'review';
   const result = await db.from('patrol_rounds').update({
     status:'interrupted', ended_at:end, end_at:end, round_end:end
   }).eq('id',round.id).eq('resource_id',shift.operator_id).eq('objective_id',shift.objective_id)
