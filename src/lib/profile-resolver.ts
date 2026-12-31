@@ -183,7 +183,7 @@ export async function resolveOperatorProfileDirect(
     if (targetObjId) {
       const { data: obj } = await supabase
         .from('objectives')
-        .select('id, name, address, latitude, longitude, geofence_radius, geofence_radius_meters')
+        .select('id, name, address, latitude, longitude, geofence_radius_meters')
         .eq('id', targetObjId)
         .maybeSingle();
 
@@ -198,14 +198,7 @@ export async function resolveOperatorProfileDirect(
           geofence_radius_meters: Number(obj.geofence_radius_meters || obj.geofence_radius || 150)
         };
 
-        // Self-heal resource table asynchronously (<5ms)
-        if (!resource.current_objective_id) {
-          supabase
-            .from('resources')
-            .update({ current_objective_id: obj.id })
-            .eq('id', resource.id)
-            .then(() => {});
-        }
+
       }
     }
 

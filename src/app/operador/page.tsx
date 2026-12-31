@@ -14,6 +14,7 @@ import { Card } from '@/components/ui/Card';
 import { cn } from '@/lib/utils';
 import Link from 'next/link';
 
+import { recoverShift } from '@/lib/recover-shift';
 import { useShift } from '@/components/providers/ShiftProvider';
 import { supabase } from '@/lib/supabase';
 import { resolveOperatorProfileDirect } from '@/lib/profile-resolver';
@@ -130,74 +131,15 @@ export default function GuardiaDashboard() {
 
   // Check DB for active shifts (only when no shift is active in memory)
   useEffect(() => {
-    const checkActiveShift = async () => {
-      if (!user || isShiftActive) return;
-
-      try {
-        const candidateIds = new Set<string>();
-        if (user.id) candidateIds.add(String(user.id));
-        if (user.email) candidateIds.add(String(user.email).toLowerCase());
-
-        const { data: resData } = await supabase
-          .from('resources')
-          .select('id, user_id, profile_id, assigned_to, email')
-          .or(`id.eq.${user.id},assigned_to.eq.${user.id},user_id.eq.${user.id},profile_id.eq.${user.id}`);
-
-        if (resData && resData.length > 0) {
-          resData.forEach((r: any) => {
-            if (r.id) candidateIds.add(String(r.id));
-            if (r.user_id) candidateIds.add(String(r.user_id));
-            if (r.profile_id) candidateIds.add(String(r.profile_id));
-            if (r.assigned_to) candidateIds.add(String(r.assigned_to));
-            if (r.email) candidateIds.add(String(r.email).toLowerCase());
-          });
-        }
-
-        if (user.email) {
-          const { data: resByEmail } = await supabase
-            .from('resources')
-            .select('id, user_id, profile_id, assigned_to')
-            .eq('email', user.email);
-          if (resByEmail) {
-            resByEmail.forEach((r: any) => {
-              if (r.id) candidateIds.add(String(r.id));
-            });
-          }
-        }
-
-        const { data: activeShifts, error } = await supabase
-          .from('guard_shifts')
-          .select('*, objectives:objective_id(latitude, longitude, geofence_radius, name)')
-          .in('status', ['activo', 'active'])
-          .order('created_at', { ascending: false });
-
-        const activeShift = (activeShifts || []).find((s: any) => 
-          Array.from(candidateIds).some(cid => cid === String(s.operator_id) || cid.toLowerCase() === String(s.operator_id).toLowerCase())
-        );
-
-        if (activeShift && !error) {
-          const realStartTime = activeShift.checkin_time ? new Date(activeShift.checkin_time) : new Date();
-          const objLoc = activeShift.objectives?.latitude && activeShift.objectives?.longitude
-            ? { lat: Number(activeShift.objectives.latitude), lng: Number(activeShift.objectives.longitude) }
-            : undefined;
-
-          startShift({
-            time: realStartTime,
-            startTime: realStartTime,
-            location: { lat: activeShift.checkin_latitude, lng: activeShift.checkin_longitude },
-            operator_id: activeShift.operator_id,
-            objective_id: activeShift.objective_id,
-            objectiveLocation: objLoc,
-            geofenceRadius: activeShift.objectives?.geofence_radius || 100,
-            objective_name: activeShift.objectives?.name
-          }, activeShift.id);
-        }
-      } catch (e) {
-        console.error('Error checking active shift:', e);
-      }
-    };
-    checkActiveShift();
-  }, [user, isShiftActive]);
+    if (!user || isShiftActive) return;
+    let cancelled = false;
+    recoverShift(supabase,user).then(recovered => {
+      if (!cancelled && recovered) startShift(recovered.data,recovered.id);
+    }).catch(() => {
+      if (!cancelled) console.warn('[704] No se pudo recuperar el turno');
+    });
+    return () => { cancelled = true; };
+  }, [user?.id, user?.email, isShiftActive]);
 
   // getElapsedTime() removed — replaced by <ElapsedTimer /> component
 

@@ -1,3 +1,4 @@
+import {interruptPatrol} from '@/lib/checkout-patrol';
 import {archiveGPS} from '@/lib/archive-gps';
 import { createServiceClient } from '@/lib/supabase-server';
 import { NextResponse } from 'next/server';
@@ -26,6 +27,10 @@ export async function POST(request: Request) {
 
     if (fetchError || !currentShift) {
       return NextResponse.json({ error: 'Turno no encontrado' }, { status: 404 });
+    }
+
+    if (currentShift.checkout_time) {
+      return NextResponse.json({shift:{id:shift_id,status:currentShift.status},alreadyClosed:true});
     }
 
     // 2. Calculate hours worked deducting abandonment time from geofencing_incidents
@@ -70,17 +75,23 @@ export async function POST(request: Request) {
     const { data: shiftFull, error: shiftErrorFull } = await supabase
       .from('guard_shifts')
       .update({ ...basePayload, total_hours: totalHours })
-      .eq('id', shift_id)
+      .eq('id', shift_id).is('checkout_time',null)
       .select()
       .single();
 
     if (shiftErrorFull) {
+      if (!['42703','PGRST204'].includes(shiftErrorFull.code)) {
+        const {data: closed} = await supabase.from('guard_shifts')
+          .select('id,status,checkout_time').eq('id',shift_id).maybeSingle();
+        if (closed?.checkout_time) return NextResponse.json({shift:closed,alreadyClosed:true});
+        throw shiftErrorFull;
+      }
       // Column may not exist yet — fallback without total_hours
       console.warn('[CHECKOUT] total_hours update failed, retrying without it:', shiftErrorFull.message);
       const { data: shiftFallback, error: shiftErrorFallback } = await supabase
         .from('guard_shifts')
         .update(basePayload)
-        .eq('id', shift_id)
+        .eq('id', shift_id).is('checkout_time',null)
         .select()
         .single();
       if (shiftErrorFallback) throw shiftErrorFallback;
@@ -97,7 +108,7 @@ export async function POST(request: Request) {
           manned_status: 'Activo',
           current_operator_id: null
         })
-        .eq('id', currentShift.objective_id);
+        .eq('id', currentShift.objective_id).eq('current_operator_id',currentShift.operator_id);
     }
 
     // 5. Update resource back to disponible and clear objective
@@ -116,7 +127,7 @@ export async function POST(request: Request) {
           latitude: null,
           longitude: null
         })
-        .or(orConditions.join(','));
+        .eq('current_shift_id',shift_id).or(orConditions.join(','));
     }
 
     // La salida queda confirmada aunque falle el archivo secundario.
@@ -126,24 +137,30 @@ export async function POST(request: Request) {
     } catch { /* No volver a cerrar el turno. */ }
     if(gpsArchive!=='stored') console.warn('[CHECKOUT] GPS',gpsArchive);
 
+    const patrolClosure = await interruptPatrol(supabase,currentShift,checkoutTime).catch(() => 'review');
+    if (patrolClosure === 'review') console.warn('[CHECKOUT] Revisar ronda pendiente');
+    const patrolNote = patrolClosure === 'interrupted' ? ' · Rondín interrumpido por egreso. Sin acreditar cumplimiento.'
+      : patrolClosure === 'review' ? ' · Revisar cierre de rondín.' : '';
+
     // 6. Insert auto checkout log in guard book (best-effort, non-blocking)
     if (currentShift.objective_id) {
       try {
-        await supabase.from('guard_book_entries').insert({
+        const {error: bookError} = await supabase.from('guard_book_entries').insert({
           objective_id: currentShift.objective_id,
           operator_id: currentShift.operator_id,
           entry_type: 'fichaje',
-          content: `CIERRE DE TURNO — Duración: ${Math.floor(durationMinutes / 60)}h ${durationMinutes % 60}m${overtimeMinutes > 0 ? ` (Horas extra: ${Math.floor(overtimeMinutes / 60)}h ${overtimeMinutes % 60}m)` : ''}`,
+          content: `CIERRE DE TURNO — Duración: ${Math.floor(durationMinutes / 60)}h ${durationMinutes % 60}m${overtimeMinutes > 0 ? ` (Horas extra: ${Math.floor(overtimeMinutes / 60)}h ${overtimeMinutes % 60}m)` : ''}${patrolNote}`,
           latitude: (latitude && !isNaN(Number(latitude))) ? Number(latitude) : null,
           longitude: (longitude && !isNaN(Number(longitude))) ? Number(longitude) : null,
           urgency: 'normal',
         });
+        if (bookError) console.warn('[CHECKOUT] Registro en libro pendiente', bookError.code);
       } catch (logErr) {
         console.warn('[CHECKOUT] Guard book entry insert non-fatal error:', logErr);
       }
     }
 
-    return NextResponse.json({ shift, durationMinutes, overtimeMinutes, gpsArchive });
+    return NextResponse.json({ shift, durationMinutes, overtimeMinutes, gpsArchive, patrolClosure });
   } catch (error: any) {
     console.error('[CHECKOUT]', error);
     return NextResponse.json({ error: error.message || 'Internal Server Error' }, { status: 500 });

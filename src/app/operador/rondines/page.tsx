@@ -59,7 +59,7 @@ function ElapsedTimer({ startIso, className }: { startIso: string; className?: s
 
 // ─── Main Component ───────────────────────────────────────────────────────────
 export default function RondinesPage() {
-  const { theme, shiftData, isShiftActive } = useShift();
+  const { theme, shiftData, shiftId, isShiftActive } = useShift();
   const isShiftActiveRef = useRef(isShiftActive);
   useEffect(() => { isShiftActiveRef.current = isShiftActive; }, [isShiftActive]);
 
@@ -108,7 +108,7 @@ export default function RondinesPage() {
 
   // ── Initial data fetch ──────────────────────────────────────────────────────
   useEffect(() => {
-    if (!objectiveId) { setLoading(false); return; }
+    if (!objectiveId || !shiftId || !operatorId) { setLoading(false); return; }
 
     const fetchData = async () => {
       setLoading(true);
@@ -127,10 +127,14 @@ export default function RondinesPage() {
         }
 
         // 2. Check for an already-active round (cross-device resilience)
+        const since = new Date(shiftData?.startTime ?? shiftData?.time);
+        if (!Number.isFinite(since.getTime())) return;
         const { data: roundData } = await supabase
           .from('patrol_rounds').select('*')
           .eq('objective_id', objectiveId)
           .eq('resource_id', operatorId)
+          .gte('created_at', since.toISOString())
+          .is('ended_at', null).is('end_at', null).is('round_end', null)
           .eq('status', 'active')
           .maybeSingle();
 
@@ -182,7 +186,7 @@ export default function RondinesPage() {
 
     fetchData();
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [objectiveId, operatorId]);
+  }, [objectiveId, operatorId, shiftId]);
 
   // ── Start GPS tracking for a round ─────────────────────────────────────────
   const startTrackingForRound = useCallback(async (roundId: string) => {
@@ -190,7 +194,7 @@ export default function RondinesPage() {
     const { GPSTracker } = await import('@/lib/gps-tracker');
 
     const tracker = new GPSTracker(
-      shiftData?.id || 'rondin-shift',
+      shiftId!,
       operatorId,
       // onUpdate callback (standard 5-60s updates)
       async (pos: any) => {
@@ -326,7 +330,7 @@ export default function RondinesPage() {
     // Store channel ref for cleanup
     (tracker as any)._realtimeChannel = channel;
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [shiftData, operatorId, objectiveId]);
+  }, [shiftData, operatorId, objectiveId, shiftId]);
 
   // ── Start Round ─────────────────────────────────────────────────────────────
   const handleStartRound = async () => {
@@ -456,7 +460,7 @@ export default function RondinesPage() {
         checkpoint_id: cp.id,
         latitude: coords.lat,
         longitude: coords.lng,
-        shift_id: shiftData?.id
+        shift_id: shiftId
       });
     } catch (err) {
       console.error('[Rondines] checkpoint validation error:', err);
@@ -464,7 +468,7 @@ export default function RondinesPage() {
       setValidating(false);
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [validations, checkpoints.length, operatorId, shiftData?.id]);
+  }, [validations, checkpoints.length, operatorId, shiftId]);
 
   // ── Auto proximity checkpoint trigger ──────────────────────────────────────
   useEffect(() => {
@@ -489,7 +493,7 @@ export default function RondinesPage() {
   );
 
   // ── Access guard ────────────────────────────────────────────────────────────
-  if (!isShiftActive || !objectiveId) {
+  if (!isShiftActive || !shiftId || !objectiveId) {
     return (
       <div className={cn('min-h-screen flex flex-col items-center justify-center p-8 text-center space-y-10', theme === 'dark' ? 'bg-black' : 'bg-[#f8f9fc]')}>
         <motion.div
