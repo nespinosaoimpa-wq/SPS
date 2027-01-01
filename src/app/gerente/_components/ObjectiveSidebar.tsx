@@ -276,7 +276,7 @@ export function ObjectiveSidebar({
                                 guard.isOnShift ? "text-[#D4AF37]" : "text-zinc-400"
                               )}>
                                 {guard.status === 'abandoned' ? '🚨 ABANDONO DE PUESTO' :
-                                 guard.status === 'offline' ? '⚠️ SIN SEÑAL / MINIMIZADO' :
+                                 guard.status === 'offline' ? 'SIN GPS RECIENTE' :
                                  guard.isOnShift ? (guard.objectives?.name || 'En Servicio') : 'Fuera de Turno'}
                               </p>
                             </div>
