@@ -1,3 +1,4 @@
+import { MAP_FIELDS } from '@/lib/map-load';
 import { isConfigured } from '@/lib/supabase';
 import { createServiceClient } from '@/lib/supabase-server';
 import { NextResponse } from 'next/server';
@@ -104,7 +105,7 @@ export async function GET() {
     // Parallel fetch using clean separate queries to prevent PostgREST join failures
     const [objectivesRes, resourcesRes, guardBookData, shiftsRes, incidentsData] = await Promise.all([
       supabase.from('objectives').select('*'),
-      supabase.from('resources').select('*'),
+      supabase.from('resources').select(MAP_FIELDS),
       fetchGuardBookEntries(),
       supabase.from('guard_shifts')
         .select('id, checkin_time, operator_id, objective_id, status')
@@ -126,11 +127,7 @@ export async function GET() {
     const rawResources = resourcesRes.data || [];
 
     // Map assigned personnel in memory cleanly
-    const objectives = rawObjectives.map((obj: any) => {
-      const assigned = rawResources.filter((r: any) => r.current_objective_id === obj.id);
-      return { ...obj, assigned_personnel: assigned };
-    });
-
+    const objectives = rawObjectives;
     // Build fast lookup maps for resources and objectives
     const resourceMap = new Map<string, any>();
     rawResources.forEach((r: any) => {
@@ -191,7 +188,7 @@ export async function GET() {
       activeShifts: shiftsRes.data || []
     }, {
       headers: {
-        'Cache-Control': 'public, s-maxage=30, stale-while-revalidate=60',
+        'Cache-Control': 'private, no-store',
       }
     });
   } catch (error: any) {

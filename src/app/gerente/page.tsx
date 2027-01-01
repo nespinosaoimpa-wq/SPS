@@ -1,5 +1,6 @@
 'use client';
 
+import { MAP_FIELDS, photoIds, serializeRefresh } from '@/lib/map-load';
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import dynamic from 'next/dynamic';
 import { AnimatePresence, motion } from 'framer-motion';
@@ -48,10 +49,38 @@ const MapView = dynamic(() => import('@/components/MapView'), {
 });
 
 export default function AdminDashboard() {
-  const [data, setData] = useState<any>({ objectives: [], resources: [], recentIncidents: [] });
+  const [snapshot, setData] = useState<any>({ objectives: [], resources: [], recentIncidents: [] });
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedObjective, setSelectedObjective] = useState<any>(null);
+  const [photos,setPhotos] = useState<Record<string,string|null>>({});
+  const photoCache=React.useRef(new Map<string,{url:string|null,at:number}>());
+  const photoKey = JSON.stringify(photoIds(snapshot.resources || [],snapshot.activeShifts || [],selectedObjective?.id));
+  useEffect(()=>{
+    let live=true;
+    const ids:string[]=JSON.parse(photoKey);
+    const cache=photoCache.current;
+    const refresh=async()=>{
+      const now=Date.now();
+      const missing=ids.filter(id=>now-(cache.get(id)?.at||0)>=30*60*1000);
+      for(let i=0;i<missing.length && live;i+=20){
+        const batch=missing.slice(i,i+20);
+        const {data:rows,error}=await supabase.from('resources').select('id,avatar_url').in('id',batch);
+        if(!live || error)return;
+        for(const id of batch){
+          if((cache.get(id)?.at||0)>now)continue;
+          cache.set(id,{url:rows?.find((r:any)=>r.id===id)?.avatar_url||null,at:now});
+        }
+      }
+      if(live)setPhotos(Object.fromEntries(ids.map(id=>[id,cache.get(id)?.url||null])));
+    };
+    void refresh().catch(()=>{});
+    const timer=window.setInterval(()=>{if(!document.hidden)void refresh().catch(()=>{});}, 30*60*1000);
+    return ()=>{ live=false; window.clearInterval(timer); };
+  },[photoKey]);
+  const data=useMemo(()=>({...snapshot,resources:(snapshot.resources||[]).map((r:any)=>({
+    ...r,avatar_url:photos[r.id] ?? null
+  }))}),[snapshot,photos]);
   const [isSidebarOpen, setIsSidebarOpen] = useState(true);
   const [isMobile, setIsMobile] = useState(false);
   const [mapCenter, setMapCenter] = useState<[number, number] | undefined>(undefined);
@@ -204,18 +233,20 @@ export default function AdminDashboard() {
 
       // Check if there is an active shift for this objective or any assigned personnel
       const activeShift = (data.activeShifts || []).find((s: any) => 
-        (s.objective_id === obj.id || (s.operator_id && personnelIdSet.has(s.operator_id))) &&
+        (s.objective_id === obj.id || (!s.objective_id && s.operator_id && personnelIdSet.has(s.operator_id))) &&
         s.status !== 'abandoned' && s.status !== 'finalizado' && s.status !== 'completed'
       );
 
       // Check if any resource at this objective has an active shift or live on shift status
-      const activeGuardOnShift = (data.resources || []).find((r: any) => {
+      const matchedShift = activeShift && (data.resources || []).find((r:any) =>
+        [r.id,r.assigned_to,r.profile_id].some(id=>id && id===activeShift.operator_id));
+      const activeGuardOnShift = matchedShift || (data.resources || []).find((r: any) => {
         const isAtObj = r.current_objective_id === obj.id || obj.current_operator_id === r.id || obj.current_operator_id === r.assigned_to || (r.id && personnelIdSet.has(r.id)) || (r.assigned_to && personnelIdSet.has(r.assigned_to));
         const hasShiftInActiveList = (data.activeShifts || []).some((s: any) => 
-          (s.operator_id === r.id || s.operator_id === r.assigned_to || s.objective_id === obj.id) && 
+          (!s.objective_id || s.objective_id === obj.id) && (s.operator_id === r.id || s.operator_id === r.assigned_to || s.operator_id === r.profile_id) && 
           s.status !== 'abandoned' && s.status !== 'finalizado' && s.status !== 'completed'
         );
-        const hasActiveShiftOnResource = r.current_shift_id != null || r.isOnShift === true || r.is_on_shift === true;
+        const hasActiveShiftOnResource = !!r.current_shift_id && (data.activeShifts || []).some((s:any)=>s.id===r.current_shift_id && s.objective_id===obj.id);
         return isAtObj && (hasShiftInActiveList || hasActiveShiftOnResource);
       });
 
@@ -233,7 +264,7 @@ export default function AdminDashboard() {
         ? (activeGuardOnShift || 
            (activeShift ? (data.resources || []).find((r: any) => r.id === activeShift.operator_id || r.assigned_to === activeShift.operator_id) : null) || 
            (obj.current_operator_id ? (data.resources || []).find((r: any) => r.id === obj.current_operator_id || r.assigned_to === obj.current_operator_id) : null) ||
-           finalPersonnel[0] || null)
+           null)
         : null;
 
       const operatorAvatar = activeOperator?.avatar_url || 
@@ -329,12 +360,12 @@ export default function AdminDashboard() {
   }, [data.recentIncidents, data.resources, data.objectives]);
 
   // --- HANDLERS ---
-  const fetchData = useCallback(async () => {
+  const fetchData = useMemo(() => serializeRefresh(async () => {
     try {
       // 1. Carga directa a Supabase (0 bytes en Vercel)
       const [objRes, resRes, shiftsRes, gbRes, incRes] = await Promise.all([
         supabase.from('objectives').select('*'),
-        supabase.from('resources').select('*'),
+        supabase.from('resources').select(MAP_FIELDS),
         supabase.from('guard_shifts')
           .select('id, checkin_time, operator_id, objective_id, status')
           .is('checkout_time', null)
@@ -359,10 +390,7 @@ export default function AdminDashboard() {
         );
         const rawResources = resRes.data || [];
 
-        const objectives = rawObjectives.map((obj: any) => {
-          const assigned = rawResources.filter((r: any) => r.current_objective_id === obj.id);
-          return { ...obj, assigned_personnel: assigned };
-        });
+        const objectives = rawObjectives;
 
         const resourceMap = new Map<string, any>();
         rawResources.forEach((r: any) => {
@@ -423,8 +451,7 @@ export default function AdminDashboard() {
       }
 
       // Fallback de respaldo en caso de anomalía en la consulta directa
-      const res = await api.dashboard.getMapData();
-      setData(res);
+      throw new Error('Datos del mapa incompletos');
     } catch (err) {
       console.warn("Direct Supabase fetch fallback to API:", err);
       try {
@@ -436,7 +463,7 @@ export default function AdminDashboard() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }), []);
 
   const handleMapboxSearch = async (query: string) => {
     setSearchQuery(query);
@@ -657,8 +684,7 @@ export default function AdminDashboard() {
   }, [data.resources]);
 
   useEffect(() => {
-    fetchData();
-    if (isMobile) setIsSidebarOpen(false);
+    fetchData(false);
 
     const channel = supabase
       .channel('map-realtime-feed')
@@ -816,6 +842,11 @@ export default function AdminDashboard() {
       .on('postgres_changes', { event: '*', schema: 'public', table: 'resources' }, (payload) => {
         if (payload.eventType === 'UPDATE') {
           const updated = payload.new as any;
+          if('avatar_url' in updated && photoCache.current.has(updated.id)){
+            photoCache.current.set(updated.id,{url:updated.avatar_url,at:Date.now()});
+            setPhotos(prev=>Object.prototype.hasOwnProperty.call(prev,updated.id) && prev[updated.id]!==updated.avatar_url
+              ? {...prev,[updated.id]:updated.avatar_url} : prev);
+          }
           setData((prev: any) => {
             const exists = prev.resources?.some((r: any) => r.id === updated.id);
             const isActive = ['activo', 'active'].includes(updated.status);
@@ -1003,16 +1034,27 @@ export default function AdminDashboard() {
       })
       .subscribe();
 
-    // Sincronización de seguridad suave cada 5 minutos (0 bytes en Vercel, Realtime WebSocket actualiza en vivo al milisegundo)
-    const interval = setInterval(() => {
-      fetchData();
-    }, 300000);
-
-    return () => {
+    // El canal sigue escuchando aunque la pestaña esté oculta.
+    let deferred=false;
+    const onVisible=()=>{
+      if(!document.hidden && deferred){
+        deferred=false;
+        void fetchData(false);
+      }
+    };
+    const interval=setInterval(()=>{
+      if(document.hidden) deferred=true;
+      else void fetchData(false);
+    },300000);
+    document.addEventListener('visibilitychange',onVisible);
+    return ()=>{
+      document.removeEventListener('visibilitychange',onVisible);
       supabase.removeChannel(channel);
       clearInterval(interval);
     };
-  }, [isMobile, fetchData]);
+  }, [fetchData]);
+
+  useEffect(()=>{if(isMobile)setIsSidebarOpen(false);},[isMobile]);
 
   return (
     <div className="flex h-[calc(100vh-4rem)] overflow-hidden relative">
@@ -1029,7 +1071,7 @@ export default function AdminDashboard() {
           searchQuery={searchQuery}
           handleMapboxSearch={handleMapboxSearch}
           filteredObjectives={filteredObjectives}
-          selectedObjective={selectedObjective}
+          selectedObjective={enrichedObjectives.find((o:any)=>o.id===selectedObjective?.id) || selectedObjective}
           setSelectedObjective={setSelectedObjective}
           activeGuards={activeGuards}
           onGuardSelect={(guard) => {
@@ -1235,7 +1277,7 @@ export default function AdminDashboard() {
         </AnimatePresence>
 
         <ObjectiveDetailPanel 
-          selectedObjective={selectedObjective}
+          selectedObjective={enrichedObjectives.find((o:any)=>o.id===selectedObjective?.id) || selectedObjective}
           isAddingPoint={isAddingPoint}
           isMobile={isMobile}
           activeGuards={activeGuards}

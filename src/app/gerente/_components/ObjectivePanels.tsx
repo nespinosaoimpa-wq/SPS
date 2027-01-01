@@ -138,7 +138,7 @@ export function ObjectiveDetailPanel({
                       {guardsList.map((guard: any) => {
                         const activeShift = activeShifts.find(s => s.objective_id === selectedObjective.id || s.operator_id === guard.id || s.operator_id === guard.assigned_to);
                         const isGuardActive = !!activeShift || guard.status === 'activo' || guard.status === 'active' || guard.status === 'online' || guard.current_shift_id != null || guard.isOnShift;
-                        const avatarUrl = guard.profiles?.avatar_url || guard.avatar_url || selectedObjective.operator_avatar;
+                        const avatarUrl = guard.profiles?.avatar_url || guard.avatar_url || (guard.id === selectedObjective.active_operator?.id ? selectedObjective.operator_avatar : null);
 
                         return (
                           <div key={guard.id || guard.assigned_to || guard.name} className="flex items-center gap-3.5 p-3 bg-white rounded-xl border border-zinc-200 shadow-sm">
