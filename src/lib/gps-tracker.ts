@@ -108,6 +108,29 @@ export class GPSTracker {
   private lastUiStamp=0;
   private latestPending=0;
   private onPageShow=()=>this.resume();
+  private permission?:PermissionStatus;
+  private onPermissionChange=()=>{
+    if(!this.isRunning || !this.permission)return;
+    if(this.permission.state==='granted'){
+      if(!this.denied)return;
+      this.denied=false;
+      this.resumed=true;
+      if(this.visible())this.openWatch();
+    }else{
+      this.denied=true;
+      this.interruptWarning();
+      this.clearWatch();
+    }
+  };
+  private async monitorPermission(){
+    try{
+      const status=await navigator.permissions?.query({name:'geolocation'});
+      if(!this.isRunning || !status || this.permission)return;
+      this.permission=status;
+      status.addEventListener('change',this.onPermissionChange);
+      if(status.state==='denied'||this.denied)this.onPermissionChange();
+    }catch{ /* El seguimiento inicial también funciona sin Permissions API. */ }
+  }
   private boundVisibilityHandler: () => void;
   private boundOnlineHandler: () => void;
 
@@ -201,11 +224,13 @@ export class GPSTracker {
     if(typeof window!=='undefined'){
       window.addEventListener('online',this.boundOnlineHandler);
       window.addEventListener('pageshow',this.onPageShow);
+      window.addEventListener('focus',this.onPageShow);
     }
     if(this.visible()){
       void this.acquireWakeLock();
       this.openWatch();
     }
+    void this.monitorPermission();
     this.startSyncLoop();
   }
 
@@ -286,6 +311,7 @@ export class GPSTracker {
       void navigator.permissions.query({name:'geolocation'}).then(result=>{
         if(this.isRunning&&this.visible()&&this.denied&&result.state==='granted'){
           this.denied=false;
+          this.resumed=true;
           this.openWatch();
         }
       }).catch(()=>{});
@@ -480,12 +506,15 @@ export class GPSTracker {
 
   async stop() {
     this.isRunning=false;
+    this.permission?.removeEventListener?.('change',this.onPermissionChange);
+    this.permission=undefined;
     this.clearWatch();
     if(this.syncTimer!==undefined)clearTimeout(this.syncTimer);
     if(typeof document!=='undefined')document.removeEventListener('visibilitychange',this.boundVisibilityHandler);
     if(typeof window!=='undefined'){
       window.removeEventListener('online',this.boundOnlineHandler);
       window.removeEventListener('pageshow',this.onPageShow);
+      window.removeEventListener('focus',this.onPageShow);
     }
     const lock=this.wakeLock;
     this.wakeLock=null;
