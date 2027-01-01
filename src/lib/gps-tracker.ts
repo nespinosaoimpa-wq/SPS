@@ -107,6 +107,16 @@ export class GPSTracker {
   private syncTimer?:ReturnType<typeof setTimeout>;
   private lastUiStamp=0;
   private latestPending=0;
+  private onFreeze=()=>{
+    if(!this.isRunning)return;
+    this.interruptWarning();
+    this.clearWatch();
+  };
+  private onThaw=()=>{
+    if(!this.isRunning)return;
+    this.resumed=true;
+    this.resume();
+  };
   private onPageShow=()=>this.resume();
   private permission?:PermissionStatus;
   private onPermissionChange=()=>{
@@ -220,7 +230,11 @@ export class GPSTracker {
     if (this.isRunning) return;
     this.isRunning = true;
 
-    if(typeof document!=='undefined')document.addEventListener('visibilitychange',this.boundVisibilityHandler);
+    if(typeof document!=='undefined'){
+      document.addEventListener('visibilitychange',this.boundVisibilityHandler);
+      document.addEventListener('freeze',this.onFreeze);
+      document.addEventListener('resume',this.onThaw);
+    }
     if(typeof window!=='undefined'){
       window.addEventListener('online',this.boundOnlineHandler);
       window.addEventListener('pageshow',this.onPageShow);
@@ -510,7 +524,11 @@ export class GPSTracker {
     this.permission=undefined;
     this.clearWatch();
     if(this.syncTimer!==undefined)clearTimeout(this.syncTimer);
-    if(typeof document!=='undefined')document.removeEventListener('visibilitychange',this.boundVisibilityHandler);
+    if(typeof document!=='undefined'){
+      document.removeEventListener('visibilitychange',this.boundVisibilityHandler);
+      document.removeEventListener('freeze',this.onFreeze);
+      document.removeEventListener('resume',this.onThaw);
+    }
     if(typeof window!=='undefined'){
       window.removeEventListener('online',this.boundOnlineHandler);
       window.removeEventListener('pageshow',this.onPageShow);
