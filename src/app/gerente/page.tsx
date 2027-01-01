@@ -1,5 +1,6 @@
 'use client';
 
+import { MAP_FIELDS, photoIds, serializeRefresh } from '@/lib/map-load';
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import dynamic from 'next/dynamic';
 import { AnimatePresence, motion } from 'framer-motion';
@@ -48,10 +49,38 @@ const MapView = dynamic(() => import('@/components/MapView'), {
 });
 
 export default function AdminDashboard() {
-  const [data, setData] = useState<any>({ objectives: [], resources: [], recentIncidents: [] });
+  const [snapshot, setData] = useState<any>({ objectives: [], resources: [], recentIncidents: [] });
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedObjective, setSelectedObjective] = useState<any>(null);
+  const [photos,setPhotos] = useState<Record<string,string|null>>({});
+  const photoCache=React.useRef(new Map<string,{url:string|null,at:number}>());
+  const photoKey = JSON.stringify(photoIds(snapshot.resources || [],snapshot.activeShifts || [],selectedObjective?.id));
+  useEffect(()=>{
+    let live=true;
+    const ids:string[]=JSON.parse(photoKey);
+    const cache=photoCache.current;
+    const refresh=async()=>{
+      const now=Date.now();
+      const missing=ids.filter(id=>now-(cache.get(id)?.at||0)>=30*60*1000);
+      for(let i=0;i<missing.length && live;i+=20){
+        const batch=missing.slice(i,i+20);
+        const {data:rows,error}=await supabase.from('resources').select('id,avatar_url').in('id',batch);
+        if(!live || error)return;
+        for(const id of batch){
+          if((cache.get(id)?.at||0)>now)continue;
+          cache.set(id,{url:rows?.find((r:any)=>r.id===id)?.avatar_url||null,at:now});
+        }
+      }
+      if(live)setPhotos(Object.fromEntries(ids.map(id=>[id,cache.get(id)?.url||null])));
+    };
+    void refresh().catch(()=>{});
+    const timer=window.setInterval(()=>{if(!document.hidden)void refresh().catch(()=>{});}, 30*60*1000);
+    return ()=>{ live=false; window.clearInterval(timer); };
+  },[photoKey]);
+  const data=useMemo(()=>({...snapshot,resources:(snapshot.resources||[]).map((r:any)=>({
+    ...r,avatar_url:photos[r.id] ?? null
+  }))}),[snapshot,photos]);
   const [isSidebarOpen, setIsSidebarOpen] = useState(true);
   const [isMobile, setIsMobile] = useState(false);
   const [mapCenter, setMapCenter] = useState<[number, number] | undefined>(undefined);
@@ -101,7 +130,12 @@ export default function AdminDashboard() {
   const [pathData, setPathData] = useState<[number, number][]>([]);
   const audioRef = React.useRef<HTMLAudioElement | null>(null);
 
+  const emergencyRef = React.useRef<any>(null);
+  useEffect(()=>()=>{emergencyRef.current=null;photoCache.current.clear();},[]);
   const handleEmergencyTrigger = useCallback(async (entry: any) => {
+    emergencyRef.current=entry;
+    setActiveEmergency(entry);
+    startCrazyHombreVivoAlarm();
     let enriched = { ...entry };
     const targetOpId = entry.operator_id || entry.resource_id;
 
@@ -109,14 +143,14 @@ export default function AdminDashboard() {
       try {
         const { data: resData } = await supabase
           .from('resources')
-          .select('id, name, avatar_url, phone, contact_phone, current_objective_id')
+          .select('id, name, avatar_url, phone, current_objective_id')
           .eq('id', targetOpId)
           .maybeSingle();
 
         if (resData) {
           enriched.operator_photo = resData.avatar_url;
           enriched.resource_name = resData.name || entry.resource_name || 'Operador';
-          enriched.operator_phone = resData.phone || resData.contact_phone || null;
+          enriched.operator_phone = resData.phone || null;
 
           if (resData.current_objective_id) {
             const { data: objData } = await supabase
@@ -141,10 +175,10 @@ export default function AdminDashboard() {
       } catch (e) {}
     }
 
+    if(emergencyRef.current!==entry)return;
     setActiveEmergency(enriched);
     
-    // Web Audio API Continuous Tactical Siren Loop
-    startCrazyHombreVivoAlarm();
+
 
     // Fallback Audio File
     if (!audioRef.current) {
@@ -166,6 +200,7 @@ export default function AdminDashboard() {
   }, []);
 
   const handleAcknowledgeEmergency = () => {
+    emergencyRef.current=null;
     setActiveEmergency(null);
     stopCrazyHombreVivoAlarm();
     if (audioRef.current) {
@@ -329,12 +364,12 @@ export default function AdminDashboard() {
   }, [data.recentIncidents, data.resources, data.objectives]);
 
   // --- HANDLERS ---
-  const fetchData = useCallback(async () => {
+  const fetchData = useMemo(() => serializeRefresh(async () => {
     try {
       // 1. Carga directa a Supabase (0 bytes en Vercel)
       const [objRes, resRes, shiftsRes, gbRes, incRes] = await Promise.all([
         supabase.from('objectives').select('*'),
-        supabase.from('resources').select('*'),
+        supabase.from('resources').select(MAP_FIELDS),
         supabase.from('guard_shifts')
           .select('id, checkin_time, operator_id, objective_id, status')
           .is('checkout_time', null)
@@ -359,10 +394,7 @@ export default function AdminDashboard() {
         );
         const rawResources = resRes.data || [];
 
-        const objectives = rawObjectives.map((obj: any) => {
-          const assigned = rawResources.filter((r: any) => r.current_objective_id === obj.id);
-          return { ...obj, assigned_personnel: assigned };
-        });
+        const objectives = rawObjectives;
 
         const resourceMap = new Map<string, any>();
         rawResources.forEach((r: any) => {
@@ -423,8 +455,7 @@ export default function AdminDashboard() {
       }
 
       // Fallback de respaldo en caso de anomalía en la consulta directa
-      const res = await api.dashboard.getMapData();
-      setData(res);
+      throw new Error('Datos del mapa incompletos');
     } catch (err) {
       console.warn("Direct Supabase fetch fallback to API:", err);
       try {
@@ -436,7 +467,7 @@ export default function AdminDashboard() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }), []);
 
   const handleMapboxSearch = async (query: string) => {
     setSearchQuery(query);
@@ -657,8 +688,7 @@ export default function AdminDashboard() {
   }, [data.resources]);
 
   useEffect(() => {
-    fetchData();
-    if (isMobile) setIsSidebarOpen(false);
+    fetchData(false);
 
     const channel = supabase
       .channel('map-realtime-feed')
@@ -751,9 +781,7 @@ export default function AdminDashboard() {
       .on('postgres_changes', { event: '*', schema: 'public', table: 'alarms' }, async (payload) => {
         if (payload.eventType === 'INSERT') {
           const alarm = payload.new as any;
-          const { data: res } = alarm.operator_id 
-            ? await supabase.from('resources').select('name').eq('id', alarm.operator_id).maybeSingle()
-            : { data: null };
+          const res = resourcesRef.current?.find((r:any)=>r.id===alarm.operator_id);
 
           const enrichedAlarm = {
             ...alarm,
@@ -778,7 +806,7 @@ export default function AdminDashboard() {
         } else if (payload.eventType === 'UPDATE') {
           const updated = payload.new as any;
           if (['resolved', 'resuelto', 'acknowledged'].includes(updated.status)) {
-            if (activeEmergency?.id === updated.id) {
+            if (updated.id && emergencyRef.current?.id === updated.id) {
               handleAcknowledgeEmergency();
             }
             setData((prev: any) => ({
@@ -816,6 +844,11 @@ export default function AdminDashboard() {
       .on('postgres_changes', { event: '*', schema: 'public', table: 'resources' }, (payload) => {
         if (payload.eventType === 'UPDATE') {
           const updated = payload.new as any;
+          if('avatar_url' in updated && photoCache.current.has(updated.id)){
+            photoCache.current.set(updated.id,{url:updated.avatar_url,at:Date.now()});
+            setPhotos(prev=>Object.prototype.hasOwnProperty.call(prev,updated.id) && prev[updated.id]!==updated.avatar_url
+              ? {...prev,[updated.id]:updated.avatar_url} : prev);
+          }
           setData((prev: any) => {
             const exists = prev.resources?.some((r: any) => r.id === updated.id);
             const isActive = ['activo', 'active'].includes(updated.status);
@@ -1003,16 +1036,27 @@ export default function AdminDashboard() {
       })
       .subscribe();
 
-    // Sincronización de seguridad suave cada 5 minutos (0 bytes en Vercel, Realtime WebSocket actualiza en vivo al milisegundo)
-    const interval = setInterval(() => {
-      fetchData();
-    }, 300000);
-
-    return () => {
+    // El canal sigue escuchando aunque la pestaña esté oculta.
+    let deferred=false;
+    const onVisible=()=>{
+      if(!document.hidden && deferred){
+        deferred=false;
+        void fetchData(false);
+      }
+    };
+    const interval=setInterval(()=>{
+      if(document.hidden) deferred=true;
+      else void fetchData(false);
+    },300000);
+    document.addEventListener('visibilitychange',onVisible);
+    return ()=>{
+      document.removeEventListener('visibilitychange',onVisible);
       supabase.removeChannel(channel);
       clearInterval(interval);
     };
-  }, [isMobile, fetchData]);
+  }, [fetchData]);
+
+  useEffect(()=>{if(isMobile)setIsSidebarOpen(false);},[isMobile]);
 
   return (
     <div className="flex h-[calc(100vh-4rem)] overflow-hidden relative">
@@ -1029,7 +1073,7 @@ export default function AdminDashboard() {
           searchQuery={searchQuery}
           handleMapboxSearch={handleMapboxSearch}
           filteredObjectives={filteredObjectives}
-          selectedObjective={selectedObjective}
+          selectedObjective={enrichedObjectives.find((o:any)=>o.id===selectedObjective?.id) || selectedObjective}
           setSelectedObjective={setSelectedObjective}
           activeGuards={activeGuards}
           onGuardSelect={(guard) => {
@@ -1235,7 +1279,7 @@ export default function AdminDashboard() {
         </AnimatePresence>
 
         <ObjectiveDetailPanel 
-          selectedObjective={selectedObjective}
+          selectedObjective={enrichedObjectives.find((o:any)=>o.id===selectedObjective?.id) || selectedObjective}
           isAddingPoint={isAddingPoint}
           isMobile={isMobile}
           activeGuards={activeGuards}
