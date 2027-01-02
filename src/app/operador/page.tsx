@@ -14,6 +14,7 @@ import { Card } from '@/components/ui/Card';
 import { cn } from '@/lib/utils';
 import Link from 'next/link';
 
+import { gpsDisplay } from '@/lib/gps-display';
 import { recoverShift } from '@/lib/recover-shift';
 import { useShift } from '@/components/providers/ShiftProvider';
 import { supabase } from '@/lib/supabase';
@@ -30,8 +31,6 @@ export default function GuardiaDashboard() {
   const [linkageDebug, setLinkageDebug] = useState<any>(null);
   const [showPanicModal, setShowPanicModal] = useState(false);
   // currentTime removed — now handled by isolated ElapsedTimer component
-  const [gpsAccuracy, setGpsAccuracy] = useState<number | null>(null);
-  const [gpsSource, setGpsSource] = useState<'Satellite' | 'WiFi/Cell' | 'Searching'>('Searching');
   const [scheduledShift, setScheduledShift] = useState<any>(null);
   
   const OPERATOR_ID = user?.id || 'recurso_demo';
@@ -110,22 +109,8 @@ export default function GuardiaDashboard() {
 
     // Timer removed — ElapsedTimer component handles its own interval
 
-    // Watch GPS accuracy for the UI auditor
-    let watchId: number | null = null;
-    if (typeof navigator !== 'undefined' && navigator.geolocation) {
-      watchId = navigator.geolocation.watchPosition(
-        (pos) => {
-          setGpsAccuracy(pos.coords.accuracy);
-          setGpsSource(pos.coords.accuracy < 30 ? 'Satellite' : 'WiFi/Cell');
-        },
-        () => setGpsSource('Searching'),
-        { enableHighAccuracy: true, timeout: 5000 }
-      );
-    }
-
     return () => {
       supabase.removeChannel(channelRes);
-      if (watchId !== null) navigator.geolocation.clearWatch(watchId);
     };
   }, [OPERATOR_ID, user?.email]);
 
@@ -235,76 +220,7 @@ export default function GuardiaDashboard() {
           </motion.div>
         )}
 
-        {/* GPS Quality Auditor (Premium Widget) */}
-        {isShiftActive && !linkageError && (() => {
-          const category = gpsAccuracy 
-            ? (() => {
-                if (gpsAccuracy <= 10) return { label: 'EXCELENTE', color: 'text-green-500', bgColor: 'bg-green-500/10', borderColor: 'border-green-500/20' };
-                if (gpsAccuracy <= 30) return { label: 'BUENA', color: 'text-green-400', bgColor: 'bg-green-400/10', borderColor: 'border-green-400/20' };
-                if (gpsAccuracy <= 100) return { label: 'MEDIA', color: 'text-amber-500', bgColor: 'bg-amber-500/10', borderColor: 'border-amber-500/20' };
-                return { label: 'BAJA', color: 'text-red-500', bgColor: 'bg-red-500/10', borderColor: 'border-red-500/20' };
-              })()
-            : { label: 'BUSCANDO', color: 'text-gray-400', bgColor: 'bg-gray-400/10', borderColor: 'border-gray-400/20' };
-          
-          return (
-            <motion.div 
-              initial={{ opacity: 0, y: 20 }}
-              animate={{ opacity: 1, y: 0 }}
-              className={cn(
-                "mb-6 p-4 rounded-3xl border backdrop-blur-xl shadow-2xl flex items-center justify-between gap-4 overflow-hidden relative",
-                theme === 'dark' ? "bg-black/60 border-white/10" : "bg-white/80 border-gray-100"
-              )}
-            >
-              <div className={cn("absolute top-0 left-0 w-2 h-full", 
-                category.label === 'EXCELENTE' || category.label === 'BUENA' ? 'bg-green-500' : 
-                category.label === 'MEDIA' ? 'bg-amber-500' : 
-                category.label === 'BAJA' ? 'bg-red-500' : 'bg-primary'
-              )} />
-              <div className="flex items-center gap-4">
-                <div className={cn(
-                  "w-12 h-12 rounded-2xl flex items-center justify-center shadow-lg transition-all",
-                  category.bgColor, category.color
-                )}>
-                  {gpsAccuracy && gpsAccuracy < 30 ? <MapPin size={24} /> : <Zap size={24} className="animate-pulse" />}
-                </div>
-                 <div>
-                  <p className={cn("text-[11px] font-black uppercase tracking-widest", theme === 'dark' ? "text-gray-400" : "text-gray-500")}>
-                    Calidad de Geolocalización
-                  </p>
-                  <div className="flex items-center gap-2 mt-0.5">
-                    <h4 className={cn("text-sm font-black uppercase italic", theme === 'dark' ? "text-white" : "text-gray-900")}>
-                      {gpsSource === 'Satellite' ? 'Señal Satelital' : 'WiFi / Triangulación'}
-                    </h4>
-                    <span className={cn(
-                      "text-[10px] px-2 py-0.5 rounded-full font-black uppercase border",
-                      category.bgColor, category.color, category.borderColor
-                    )}>
-                      {category.label}
-                    </span>
-                    {gpsAccuracy && (
-                      <span className={cn(
-                        "text-[10px] px-2 py-0.5 rounded-full font-black uppercase border",
-                        category.bgColor, category.color, category.borderColor
-                      )}>
-                        ±{Math.round(gpsAccuracy)}m
-                      </span>
-                    )}
-                  </div>
-                </div>
-              </div>
-              
-              <div className="hidden md:block max-w-[200px]">
-                <p className="text-[11px] text-gray-400 font-medium leading-relaxed">
-                  {category.label === 'EXCELENTE' ? 'Precisión máxima certificada. Operación táctica óptima.' :
-                   category.label === 'BUENA' ? 'Precisión aceptable para operación de seguridad estándar.' :
-                   category.label === 'MEDIA' ? '🛡️ Señal indoor / Triangulación. Tolerancia inteligente activada.' :
-                   category.label === 'BAJA' ? '🛡️ Baja precisión indoor. Tolerancia inteligente activa, tu reloj sigue computando.' :
-                   'Buscando señal GPS...'}
-                </p>
-              </div>
-            </motion.div>
-          );
-        })()}
+        {isShiftActive && !linkageError && <ShiftSignal key={shiftId} data={shiftData} />}
 
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
           
@@ -586,5 +502,37 @@ export default function GuardiaDashboard() {
         location={shiftData?.location}
       />
     </div>
+  );
+}
+
+
+function ShiftSignal({data}: {data: {gpsCapturedAt?:number; gpsConfirmedAt?:number; location?:{accuracy?:number}} | null}) {
+  const [signal, setSignal] = useState({now:0, online:true});
+  useEffect(() => {
+    const refresh = () => {
+      if (!document.hidden) setSignal({now:Date.now(), online:navigator.onLine});
+    };
+    refresh();
+    const timer = window.setInterval(refresh, 15000);
+    document.addEventListener('visibilitychange', refresh);
+    window.addEventListener('online', refresh);
+    window.addEventListener('offline', refresh);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', refresh);
+      window.removeEventListener('online', refresh);
+      window.removeEventListener('offline', refresh);
+    };
+  }, []);
+  const state = gpsDisplay(data, signal.now ? Date.now() : 0, signal.online);
+  return (
+    <section className="mb-5 rounded-2xl border border-current/15 px-4 py-3">
+      <div className="flex items-center gap-2">
+        <MapPin size={18} className={state.ok ? 'text-emerald-500' : 'text-amber-500'} />
+        <strong role="status" className="text-sm">{state.label}</strong>
+        {state.accuracy != null && <span className="ml-auto text-xs">±{Math.ceil(state.accuracy)} m</span>}
+      </div>
+      <p className="mt-1 text-xs opacity-80">{state.hint}</p>
+    </section>
   );
 }
