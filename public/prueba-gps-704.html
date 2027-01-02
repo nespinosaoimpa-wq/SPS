@@ -1,0 +1,488 @@
+<!doctype html><html lang="es-AR"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none';style-src 'unsafe-inline';script-src 'unsafe-inline';connect-src 'none';base-uri 'none';form-action 'none'"><title>704 · Prueba local de GPS</title>
+<style>body{background:#101820;color:#f8f9fa;font:17px/1.5 system-ui;margin:auto;max-width:28rem;padding:6vh 6vw}small{color:#62e2c3;letter-spacing:.12em;font-weight:700}h1{font-size:1.7rem;line-height:1.2}section{background:#1d303c;border-radius:16px;padding:1.1rem;margin:1rem 0;border:1px solid #44606c}button{display:block;margin:.8rem 0;width:100%;padding:1rem;border:0;border-radius:12px;font:inherit;font-weight:bold;background:#62e2c3;color:#112333}button:disabled{display:none}p{color:#ccd8e0;font-size:.93rem}strong{color:#62e2c3}</style></head>
+<body><small>704 &nbsp; / &nbsp; PRUEBA LOCAL</small><h1>GPS al desbloquear</h1>
+<p>Esta página no guarda ni envía coordenadas. No inicia turnos ni genera alarmas. Solo mide cuánto tarda en llegar una lectura nueva al volver a Chrome.</p>
+<section aria-live="polite"><strong id="state">Listo para empezar</strong><div id="info">Permití la ubicación cuando Chrome te la pida.</div></section>
+<button id="go">Iniciar prueba</button><button disabled id="stop">Detener prueba</button>
+<p>Usá el botón físico para bloquear la pantalla durante un minuto. Volvé a esta pestaña al desbloquear. El seguimiento de prueba se detiene al obtener el resultado.</p>
+<script>
+function validCoords(lat, lng) {
+    return Number.isFinite(lat) && Number.isFinite(lng) && Math.abs(lat) <= 90 && Math.abs(lng) <= 180 &&
+        (lat !== 0 || lng !== 0);
+}
+function validSite(location, radius) {
+    return !!location && validCoords(location.lat, location.lng) && Number.isFinite(radius) && Number(radius) > 0;
+}
+function calculateDistance(lat1, lon1, lat2, lon2) {
+    const R = 6371e3;
+    const φ1 = lat1 * Math.PI / 180;
+    const φ2 = lat2 * Math.PI / 180;
+    const Δφ = (lat2 - lat1) * Math.PI / 180;
+    const Δλ = (lon2 - lon1) * Math.PI / 180;
+    const a = Math.sin(Δφ / 2) * Math.sin(Δφ / 2) +
+        Math.cos(φ1) * Math.cos(φ2) *
+            Math.sin(Δλ / 2) * Math.sin(Δλ / 2);
+    const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+    return R * c;
+}
+const GRACE_PERIOD_MS = 30000;
+const ADAPTIVE_STATIONARY_SPEED = 0.35;
+const STATIONARY_TIME_THRESHOLD = 45000;
+const NORMAL_INTERVAL = 25000;
+const STATIONARY_INTERVAL = 60000;
+class GPSTracker {
+    onUpdate;
+    onError;
+    shiftId;
+    operatorId;
+    isSyncing = false;
+    wakeLock = null;
+    watchId = null;
+    isRunning = false;
+    objectiveLocation;
+    geofenceRadius;
+    objectiveId;
+    loadingSite = false;
+    retrySiteAt = 0;
+    gracePeriodStart = null;
+    isCurrentlyOutside = false;
+    alertTriggered = false;
+    lastUpdateTs = 0;
+    resumed = false;
+    stationaryStartTime = null;
+    lastTransmittedPos = null;
+    highFrequencyMode = false;
+    lastHighFreqPos = null;
+    roundId;
+    onTracePoint;
+    accumulatedDistance = 0;
+    traceBuffer = [];
+    flushTimerId = null;
+    TRACE_BUFFER_SIZE = 10;
+    TRACE_FLUSH_INTERVAL = 30000;
+    currentBackoffMs = 5000;
+    watchVersion = 0;
+    lastFix = 0;
+    lastWatch = 0;
+    denied = false;
+    lockPending = false;
+    syncTimer;
+    lastUiStamp = 0;
+    latestPending = 0;
+    onFreeze = () => {
+        if (!this.isRunning)
+            return;
+        this.interruptWarning();
+        this.clearWatch();
+    };
+    onThaw = () => {
+        if (!this.isRunning)
+            return;
+        this.resumed = true;
+        this.resume();
+    };
+    onPageShow = () => this.resume();
+    permission;
+    onPermissionChange = () => {
+        if (!this.isRunning || !this.permission)
+            return;
+        if (this.permission.state === 'granted') {
+            if (!this.denied)
+                return;
+            this.denied = false;
+            this.resumed = true;
+            if (this.visible())
+                this.openWatch();
+        }
+        else {
+            this.denied = true;
+            this.interruptWarning();
+            this.clearWatch();
+        }
+    };
+    async monitorPermission() {
+        try {
+            const status = await navigator.permissions?.query({ name: 'geolocation' });
+            if (!this.isRunning || !status || this.permission)
+                return;
+            this.permission = status;
+            status.addEventListener('change', this.onPermissionChange);
+            if (status.state === 'denied' || this.denied)
+                this.onPermissionChange();
+        }
+        catch { }
+    }
+    boundVisibilityHandler;
+    boundOnlineHandler;
+    constructor(shiftId, operatorId, onUpdate, onError, objectiveData) {
+        const isShiftValid = typeof shiftId === 'string' && shiftId.length > 5;
+        const isOperatorValid = typeof operatorId === 'string' && operatorId.length > 2;
+        this.shiftId = isShiftValid ? shiftId : 'invalid_shift';
+        this.operatorId = isOperatorValid ? operatorId : 'invalid_operator';
+        this.onUpdate = typeof onUpdate === 'function' ? onUpdate : () => { };
+        this.onError = typeof onError === 'function' ? onError : () => { };
+        this.boundVisibilityHandler = this.handleVisibilityChange.bind(this);
+        this.boundOnlineHandler = this.handleOnline.bind(this);
+        if (objectiveData) {
+            this.objectiveLocation = objectiveData.location;
+            this.geofenceRadius = objectiveData.radius;
+            this.objectiveId = objectiveData.id;
+        }
+        if (this.objectiveId && !validSite(this.objectiveLocation, this.geofenceRadius)) {
+            this.objectiveLocation = undefined;
+            this.geofenceRadius = undefined;
+            void this.fetchDynamicGeofenceData();
+        }
+    }
+    async fetchDynamicGeofenceData() { }
+    setHighFrequencyMode(enabled, roundId) {
+        this.highFrequencyMode = enabled;
+        this.roundId = roundId;
+        if (enabled) {
+            console.log(`[704 GPS] High-Frequency Mode ACTIVE (Round: ${roundId})`);
+            this.accumulatedDistance = 0;
+            this.startFlushTimer();
+        }
+        else {
+            console.log('[704 GPS] High-Frequency Mode DISABLED');
+            this.lastHighFreqPos = null;
+            this.flushTraceBuffer();
+            this.stopFlushTimer();
+        }
+    }
+    startFlushTimer() {
+        this.stopFlushTimer();
+        this.flushTimerId = setInterval(() => {
+            if (this.traceBuffer.length > 0) {
+                this.flushTraceBuffer();
+            }
+        }, this.TRACE_FLUSH_INTERVAL);
+    }
+    stopFlushTimer() {
+        if (this.flushTimerId) {
+            clearInterval(this.flushTimerId);
+            this.flushTimerId = null;
+        }
+    }
+    async start() {
+        if (this.isRunning)
+            return;
+        this.isRunning = true;
+        if (typeof document !== 'undefined') {
+            document.addEventListener('visibilitychange', this.boundVisibilityHandler);
+            document.addEventListener('freeze', this.onFreeze);
+            document.addEventListener('resume', this.onThaw);
+        }
+        if (typeof window !== 'undefined') {
+            window.addEventListener('online', this.boundOnlineHandler);
+            window.addEventListener('pageshow', this.onPageShow);
+            window.addEventListener('focus', this.onPageShow);
+        }
+        if (this.visible()) {
+            void this.acquireWakeLock();
+            this.openWatch();
+        }
+        void this.monitorPermission();
+        this.startSyncLoop();
+    }
+    visible() {
+        return typeof document === 'undefined' || document.visibilityState === 'visible';
+    }
+    interruptWarning() {
+        if (!this.alertTriggered) {
+            this.gracePeriodStart = null;
+            this.isCurrentlyOutside = false;
+        }
+    }
+    clearWatch() {
+        this.watchVersion++;
+        if (this.watchId !== null)
+            navigator.geolocation?.clearWatch(this.watchId);
+        this.watchId = null;
+    }
+    openWatch(relaxed = false) {
+        if (!this.isRunning || !this.visible() || this.denied)
+            return;
+        this.clearWatch();
+        this.lastWatch = Date.now();
+        const version = this.watchVersion;
+        const current = () => this.isRunning && version === this.watchVersion && this.visible();
+        if (!navigator.geolocation) {
+            this.onError({ code: 0, message: 'GPS no disponible' });
+            return;
+        }
+        try {
+            this.watchId = navigator.geolocation.watchPosition(p => {
+                if (current() && p.timestamp >= this.lastWatch)
+                    this.handlePosition(p);
+            }, err => {
+                if (!current())
+                    return;
+                this.interruptWarning();
+                if (err.code === 1) {
+                    this.denied = true;
+                    this.clearWatch();
+                }
+                if (err.code === 3 && !relaxed) {
+                    this.openWatch(true);
+                    return;
+                }
+                this.onError({ code: err.code, message: err.message });
+            }, { enableHighAccuracy: !relaxed, maximumAge: 0, timeout: relaxed ? 30000 : 20000 });
+        }
+        catch {
+            this.onError({ code: 0, message: 'No se pudo iniciar el GPS' });
+        }
+    }
+    async acquireWakeLock() {
+        if (!this.isRunning || !this.visible() || !('wakeLock' in navigator) || this.lockPending ||
+            (this.wakeLock && !this.wakeLock.released))
+            return;
+        this.lockPending = true;
+        try {
+            const lock = await navigator.wakeLock.request('screen');
+            if (this.isRunning && this.visible())
+                this.wakeLock = lock;
+            else
+                await lock.release();
+        }
+        catch { }
+        finally {
+            this.lockPending = false;
+        }
+    }
+    handleVisibilityChange() {
+        if (!this.isRunning)
+            return;
+        if (this.visible()) {
+            this.resumed = true;
+            this.resume();
+        }
+        else {
+            this.interruptWarning();
+            this.clearWatch();
+            if (this.traceBuffer.length)
+                void this.flushTraceBuffer();
+        }
+    }
+    resume() {
+        if (!this.isRunning || !this.visible())
+            return;
+        void this.acquireWakeLock();
+        if (this.denied && navigator.permissions) {
+            void navigator.permissions.query({ name: 'geolocation' }).then(result => {
+                if (this.isRunning && this.visible() && this.denied && result.state === 'granted') {
+                    this.denied = false;
+                    this.resumed = true;
+                    this.openWatch();
+                }
+            }).catch(() => { });
+        }
+        if (this.watchId === null || Date.now() - Math.max(this.lastWatch, this.lastFix) > 90000) {
+            this.interruptWarning();
+            this.openWatch();
+        }
+        if (navigator.onLine)
+            void this.syncPendingPoints();
+    }
+    handleOnline() {
+        if (!this.isRunning)
+            return;
+        this.currentBackoffMs = 5000;
+        if (this.traceBuffer.length)
+            void this.flushTraceBuffer();
+        if (this.visible())
+            this.resume();
+        else
+            void this.syncPendingPoints();
+    }
+    handlePosition(pos) {
+        const now = Date.now();
+        const speed = pos.coords.speed || 0;
+        const lat = pos.coords.latitude;
+        const lng = pos.coords.longitude;
+        if (!this.isRunning || !this.visible() || !validCoords(lat, lng) || !Number.isFinite(pos.timestamp) ||
+            pos.timestamp <= this.lastFix || pos.timestamp < now - 30000 || pos.timestamp > now + 5000 ||
+            !Number.isFinite(pos.coords.accuracy) || pos.coords.accuracy <= 0)
+            return;
+        if (this.lastFix && pos.timestamp - this.lastFix > 90000)
+            this.interruptWarning();
+        this.lastFix = pos.timestamp;
+        if (this.objectiveId && !validSite(this.objectiveLocation, this.geofenceRadius)) {
+            void this.fetchDynamicGeofenceData();
+        }
+        if (this.highFrequencyMode && this.roundId) {
+            const distFromLast = this.lastHighFreqPos
+                ? calculateDistance(lat, lng, this.lastHighFreqPos.lat, this.lastHighFreqPos.lng)
+                : 999;
+            if (distFromLast >= 3) {
+                if (this.lastHighFreqPos && distFromLast !== 999) {
+                    this.accumulatedDistance += distFromLast;
+                }
+                this.lastHighFreqPos = { lat, lng };
+                this.savePatrolTracePoint({
+                    round_id: this.roundId,
+                    latitude: lat,
+                    longitude: lng,
+                    accuracy: pos.coords.accuracy,
+                    speed: pos.coords.speed,
+                    heading: pos.coords.heading
+                });
+                if (this.onTracePoint) {
+                    this.onTracePoint({
+                        lat,
+                        lng,
+                        accuracy: pos.coords.accuracy,
+                        speed: pos.coords.speed,
+                        heading: pos.coords.heading,
+                        timestamp: new Date().toISOString(),
+                        totalDistance: this.accumulatedDistance
+                    });
+                }
+            }
+        }
+        const distFromLast = this.lastTransmittedPos
+            ? calculateDistance(lat, lng, this.lastTransmittedPos.lat, this.lastTransmittedPos.lng)
+            : 999;
+        if (speed < ADAPTIVE_STATIONARY_SPEED || distFromLast < 10) {
+            if (this.stationaryStartTime === null)
+                this.stationaryStartTime = now;
+        }
+        else {
+            this.stationaryStartTime = null;
+        }
+        const isStationary = this.stationaryStartTime !== null && (now - this.stationaryStartTime > STATIONARY_TIME_THRESHOLD);
+        const currentInterval = isStationary ? STATIONARY_INTERVAL : NORMAL_INTERVAL;
+        if (this.shiftId !== 'pending_validation' && this.shiftId !== 'invalid_shift' &&
+            this.objectiveLocation && this.geofenceRadius && validSite(this.objectiveLocation, this.geofenceRadius)) {
+            const distance = calculateDistance(lat, lng, this.objectiveLocation.lat, this.objectiveLocation.lng);
+            const accuracy = pos.coords.accuracy || 0;
+            const effectiveDistance = Math.max(0, distance - accuracy);
+            const isOutside = effectiveDistance > this.geofenceRadius;
+            if (isOutside) {
+                if (!this.isCurrentlyOutside) {
+                    this.isCurrentlyOutside = true;
+                    this.gracePeriodStart = now;
+                    this.handleGeofenceWarning({ distance, effectiveDistance, graceRemaining: GRACE_PERIOD_MS });
+                }
+                else if (!this.alertTriggered && (now - (this.gracePeriodStart || 0) > GRACE_PERIOD_MS)) {
+                    this.alertTriggered = true;
+                    this.handleAbandonment({ distance, effectiveDistance, latitude: lat, longitude: lng });
+                }
+            }
+            else {
+                if (this.isCurrentlyOutside) {
+                    this.isCurrentlyOutside = false;
+                    this.gracePeriodStart = null;
+                    if (this.alertTriggered) {
+                        this.alertTriggered = false;
+                        this.handleReturn({ distance, effectiveDistance, latitude: lat, longitude: lng });
+                    }
+                }
+            }
+        }
+        if (now - this.lastUpdateTs >= (this.resumed ? 10000 : currentInterval)) {
+            this.resumed = false;
+            this.lastUpdateTs = now;
+            this.lastTransmittedPos = { lat, lng };
+            const payload = {
+                latitude: lat,
+                longitude: lng,
+                accuracy: pos.coords.accuracy,
+                speed: pos.coords.speed,
+                heading: pos.coords.heading,
+                timestamp: pos.timestamp,
+                isStationary,
+                isOutside: this.alertTriggered,
+                distanceToObjective: this.objectiveLocation ? calculateDistance(lat, lng, this.objectiveLocation.lat, this.objectiveLocation.lng) : null
+            };
+            this.handleLocationUpdate(payload);
+        }
+    }
+    savePatrolTracePoint(data) {
+        this.traceBuffer.push({
+            shift_id: this.shiftId,
+            round_id: data.round_id,
+            latitude: data.latitude,
+            longitude: data.longitude,
+            accuracy: data.accuracy,
+            speed: data.speed,
+            heading: data.heading
+        });
+        console.log(`[704 GPS] Trace buffered (${this.traceBuffer.length}/${this.TRACE_BUFFER_SIZE})`);
+        if (this.traceBuffer.length >= this.TRACE_BUFFER_SIZE) {
+            this.flushTraceBuffer();
+        }
+    }
+    async flushTraceBuffer() { }
+    async stop() {
+        this.isRunning = false;
+        this.permission?.removeEventListener?.('change', this.onPermissionChange);
+        this.permission = undefined;
+        this.clearWatch();
+        if (this.syncTimer !== undefined)
+            clearTimeout(this.syncTimer);
+        if (typeof document !== 'undefined') {
+            document.removeEventListener('visibilitychange', this.boundVisibilityHandler);
+            document.removeEventListener('freeze', this.onFreeze);
+            document.removeEventListener('resume', this.onThaw);
+        }
+        if (typeof window !== 'undefined') {
+            window.removeEventListener('online', this.boundOnlineHandler);
+            window.removeEventListener('pageshow', this.onPageShow);
+            window.removeEventListener('focus', this.onPageShow);
+        }
+        const lock = this.wakeLock;
+        this.wakeLock = null;
+        if (lock)
+            void lock.release().catch(() => { });
+        await this.flushTraceBuffer();
+        this.stopFlushTimer();
+    }
+    handleLocationUpdate(data) { this.onUpdate({ timestamp: data.timestamp }); }
+    startSyncLoop() {
+        const loop = () => {
+            if (!this.isRunning)
+                return;
+            if (this.visible() && !this.denied && Date.now() - Math.max(this.lastWatch, this.lastFix) > 90000) {
+                this.interruptWarning();
+                this.openWatch();
+            }
+            if (navigator.onLine && !this.isSyncing) {
+                void this.syncPendingPoints();
+            }
+            if (this.isRunning)
+                this.syncTimer = setTimeout(loop, 15000);
+        };
+        loop();
+    }
+    async syncPendingPoints() { }
+}
+
+const el=id=>document.getElementById(id);
+let t=null,first=0,hidden=0,back=0,wait=0,watchdog=0;
+function show(a,b){el('state').textContent=a;el('info').textContent=b}
+function finish(a,b){const old=t;t=null;if(old)void old.stop();clearTimeout(wait);clearTimeout(watchdog);el('go').disabled=false;el('stop').disabled=true;show(a,b)}
+document.addEventListener('visibilitychange',()=>{
+ if(!t||!first)return;
+ if(document.hidden){hidden=Date.now();back=0;clearTimeout(wait)}
+ else if(hidden){
+ back=Date.now();show('Buscando una lectura nueva','Mantené Chrome abierto.');
+ wait=setTimeout(()=>finish('Sin lectura nueva en 90 s','Revisá los permisos y la señal.'),90000);
+ }
+});
+el('go').onclick=()=>{
+ first=hidden=back=0;
+ el('go').disabled=true;el('stop').disabled=false;
+ show('Buscando ubicación','Esperá la primera lectura antes de bloquear.');
+ watchdog=setTimeout(()=>finish('Tiempo agotado','Podés volver a intentar.'),240000);
+ t=new GPSTracker('pending_validation','prueba-local',p=>{
+ if(!t)return;
+ if(!first){first=Date.now();show('Primera lectura recibida','Ahora bloqueá la pantalla 60 segundos y volvé a esta pestaña.');return}
+ if(back && p.timestamp>=back){const pausa=Math.round((back-hidden)/1000);finish(pausa>=55?'GPS recuperado':'Repetí con un minuto de bloqueo','Pausa de '+pausa+' s. Nueva lectura en '+((Date.now()-back)/1000).toFixed(1)+' s.')}
+ },e=>{if(e.code===1)finish('Permiso denegado','Habilitá la ubicación para realizar la prueba.');else if(t)show('Esperando una señal válida','Dejá Chrome abierto.')});
+ void t.start()
+};
+el('stop').onclick=()=>finish('Prueba detenida','Podés volver a iniciar.');
+window.addEventListener('pagehide',()=>finish('Prueba detenida','Se cerró la página.'));
+</script></body></html>
