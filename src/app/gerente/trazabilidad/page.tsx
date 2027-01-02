@@ -1,5 +1,6 @@
 'use client';
 
+import {readTrace,reviewPage} from '@/lib/round-review';
 import React, { useState, useEffect } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { 
@@ -35,51 +36,50 @@ export default function TrazabilidadForense() {
   const [searchQuery, setSearchQuery] = useState('');
   const [viewMode, setViewMode] = useState<'route' | 'heatmap'>('route');
 
-  useEffect(() => {
-    fetchRounds();
-  }, []);
-
-  const fetchRounds = async () => {
+  const [review,setReview]=useState(false);
+  const [page,setPage]=useState(0);
+  const [more,setMore]=useState(false);
+  const [failed,setFailed]=useState(false);
+  const [traceError,setTraceError]=useState(false);
+  const request=React.useRef(0);
+  useEffect(()=>{
+    let live=true;
     setLoadingRounds(true);
-    try {
-      const { data, error } = await supabase
-        .from('patrol_rounds')
-        .select(`
-          *,
-          objectives(name),
-          resources(name)
-        `)
-        .order('round_start', { ascending: false })
-        .limit(20);
-      
-      if (data) setRounds(data);
-    } catch (e) {
-      console.error(e);
-    } finally {
-      setLoadingRounds(false);
+    setFailed(false);
+    setSelectedRound(null);
+    setTracePoints([]);
+    setRounds([]);
+    setMore(false);
+    async function load(){
+      let query=supabase.from('patrol_rounds')
+        .select('id,round_start,created_at,resource_id,operator_id,objective_id,status,end_at,ended_at,round_end,objectives(name),resources(name)');
+      if(review)query=query.is('end_at',null).is('ended_at',null).is('round_end',null);
+      const {data,error}=await query.order('created_at',{ascending:false}).order('id').range(page*20,page*20+20);
+      if(error || !data)throw Error('Consulta de rondines incompleta');
+      if(!live)return;
+      const rows=data.slice(0,20);
+      setMore(data.length>20);
+      const result=review ? await reviewPage(supabase,rows) : rows;
+      if(live)setRounds(result);
     }
-  };
+    load().catch(()=>{if(live)setFailed(true);}).finally(()=>{if(live)setLoadingRounds(false);});
+    return ()=>{live=false; request.current++;};
+  },[review,page]);
 
-  const fetchTrace = async (roundId: string) => {
-    setLoadingTrace(true);
-    try {
-      const { data, error } = await supabase
-        .from('patrol_trace')
-        .select('*')
-        .eq('round_id', roundId)
-        .order('created_at', { ascending: true });
-      
-      if (data) setTracePoints(data);
-    } catch (e) {
-      console.error(e);
-    } finally {
-      setLoadingTrace(false);
-    }
-  };
-
-  const handleSelectRound = (round: any) => {
+  const handleSelectRound = async (round:any)=>{
+    const token=++request.current;
     setSelectedRound(round);
-    fetchTrace(round.id);
+    setTracePoints([]);
+    setLoadingTrace(true);
+    setTraceError(false);
+    try{
+      const points=await readTrace(supabase,[round.id],true);
+      if(token===request.current)setTracePoints(points);
+    }catch{
+      if(token===request.current)setTraceError(true);
+    }finally{
+      if(token===request.current)setLoadingTrace(false);
+    }
   };
 
   const filteredRounds = rounds.filter(r => 
@@ -118,15 +118,24 @@ export default function TrazabilidadForense() {
               <input 
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="BUSCAR PATRULLA U OPERATIVO..." 
+                placeholder="BUSCAR EN ESTA PÁGINA..." 
                 className="w-full pl-12 h-14 bg-white/5 border border-white/10 rounded-2xl text-[10px] text-white uppercase tracking-widest focus:border-primary/50 outline-none transition-all shadow-2xl" 
               />
            </div>
 
+           <div className="flex flex-wrap gap-3 text-xs text-white items-center">
+             <button type="button" className="text-amber-300" aria-pressed={review}
+               onClick={()=>{setReview(!review);setPage(0);setSearchQuery('');}}>
+               {review ? 'Ver todos' : 'Revisar sin fin'}
+             </button>
+             <button disabled={loadingRounds || page===0} className="disabled:opacity-30" onClick={()=>setPage(page-1)}>Anterior</button>
+             <span>{page+1}</span>
+             <button disabled={loadingRounds || !more} className="disabled:opacity-30" onClick={()=>setPage(page+1)}>Siguiente</button>
+           </div>
            <Card className="flex-1 liquid-glass border-white/5 rounded-[3rem] overflow-hidden flex flex-col shadow-2xl">
               <div className="p-6 border-b border-white/5 flex justify-between items-center">
                  <h4 className="text-[10px] font-black text-zinc-500 uppercase tracking-widest flex items-center gap-2">
-                    <History size={14} className="text-primary" /> RONDINES RECIENTES
+                    <History size={14} className="text-primary" /> {review ? 'SIN FIN REGISTRADO' : 'RONDINES RECIENTES'}
                  </h4>
                  <div className="w-8 h-8 rounded-lg bg-white/5 flex items-center justify-center text-zinc-600">
                     <Filter size={14} />
@@ -138,6 +147,8 @@ export default function TrazabilidadForense() {
                     Array.from({ length: 5 }).map((_, i) => (
                        <div key={i} className="h-24 bg-white/5 rounded-3xl animate-pulse" />
                     ))
+                 ) : failed ? (
+                    <p role="alert" className="text-amber-300 text-sm">No se pudo verificar la página completa. Volvé a consultar.</p>
                  ) : filteredRounds.length === 0 ? (
                     <div className="h-full flex flex-col items-center justify-center text-zinc-600 space-y-4 opacity-50">
                        <FileSearch size={48} />
@@ -164,11 +175,12 @@ export default function TrazabilidadForense() {
                              <MapIcon size={20} />
                           </div>
                           <span className="text-[9px] font-mono font-black text-zinc-500">
-                             {new Date(round.round_start).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                             {new Date(round.round_start || round.created_at).toLocaleString('es-AR',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit',timeZone:'America/Argentina/Buenos_Aires'})}
                           </span>
                        </div>
                        <div>
                           <p className={cn("text-xs font-black uppercase tracking-tight truncate", selectedRound?.id === round.id ? "text-primary" : "text-white group-hover:text-primary transition-all")}>
+                            {round.review && <span className="block text-amber-300 text-xs whitespace-normal">{round.review}</span>}
                             {round.objectives?.name || 'Objetivo Desconocido'}
                           </p>
                           <p className="text-[9px] text-zinc-600 font-bold uppercase mt-1 flex items-center gap-2">
@@ -186,12 +198,15 @@ export default function TrazabilidadForense() {
            <AnimatePresence mode="wait">
               {selectedRound ? (
                   <motion.div 
-                    key="map-visible"
+                    key={selectedRound.id}
                     initial={{ opacity: 0, scale: 0.98 }}
                     animate={{ opacity: 1, scale: 1 }}
                     exit={{ opacity: 0, scale: 0.98 }}
                     className="w-full h-full flex flex-col"
                   >
+                    {selectedRound.review && <div className="text-sm text-amber-300 mb-3">
+                      {selectedRound.review}. El egreso no acredita que se haya completado el recorrido.
+                    </div>}
                     {/* View Toggle Tabs */}
                     <div className="flex items-center gap-2 mb-4 shrink-0">
                       <button
@@ -249,9 +264,9 @@ export default function TrazabilidadForense() {
                                 <AlertCircle className="text-red-500" size={40} />
                             </div>
                             <div className="space-y-2">
-                                <h3 className="text-2xl font-black text-white uppercase italic">Sin Datos de Trayectoria</h3>
+                                <h3 className="text-2xl font-black text-white uppercase italic">{traceError ? 'No se pudo verificar el recorrido' : 'Sin datos de trayectoria'}</h3>
                                 <p className="text-zinc-500 text-xs max-w-xs mx-auto leading-relaxed uppercase font-bold tracking-widest">
-                                    No se encontraron puntos de alta frecuencia para esta ronda. Es posible que el operador no tuviera el modo de rastreo activo.
+                                    {traceError ? 'Volvé a seleccionar el rondín para consultar la traza completa.' : 'No hay puntos visibles para esta ronda.'}
                                 </p>
                             </div>
                         </div>
