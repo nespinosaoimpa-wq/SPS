@@ -73,3 +73,45 @@ test('Por defecto, incluso una ronda vinculada queda para revisión sin modifica
  assert.equal(await interruptPatrol(db,shift,end),'review');
  assert.equal(db.writes.length,0);
 });
+
+const {gpsDisplay}=lib('gps-display');
+const reading={gpsCapturedAt:100000,gpsConfirmedAt:100000,location:{accuracy:12}};
+test('Solo el acuse del mismo punto confirma la posición',()=>{
+ assert.equal(gpsDisplay(reading,110000,true).ok,true);
+ assert.equal(gpsDisplay({...reading,gpsConfirmedAt:99999},110000,true).label,'Envío pendiente');
+ assert.equal(gpsDisplay(reading,110000,false).label,'Sin conexión');
+ assert.equal(gpsDisplay(null,110000,true).label,'Esperando GPS');
+});
+test('Una ubicación vencida o futura no conserva la precisión ni la confirmación',()=>{
+ for(const now of [190001,90000]){
+   const state=gpsDisplay(reading,now,true);
+   assert.equal(state.accuracy,null);
+   assert.equal(state.ok,false);
+ }
+});
+test('Inicio no abre otro GPS ni adivina el origen de la señal',()=>{
+ assert.doesNotMatch(fs.readFileSync('src/app/operador/page.tsx','utf8'),/watchPosition|gpsSource|Señal Satelital/);
+});
+test('Restaurar permiso reactiva una sola vez y respeta pantalla oculta y finalización',async()=>{
+ const {GPSTracker}=lib('gps-tracker',{'./geofence-center':lib('geofence-center'),'./db':{}});
+ const prev=Object.getOwnPropertyDescriptor(globalThis,'navigator');
+ const perm=Object.assign(new EventTarget(),{state:'denied'});
+ let n=0,visible=true;
+ const geo={watchPosition(){return ++n},clearWatch(){}};
+ Object.defineProperty(globalThis,'navigator',{configurable:true,value:{geolocation:geo,permissions:{query:async()=>perm},onLine:false}});
+ const tracker=new GPSTracker('turno1','recurso',()=>{},()=>{});
+ tracker.visible=()=>visible;
+ const change=state=>{perm.state=state;perm.dispatchEvent(new Event('change'))};
+ try{
+   tracker.isRunning=true;
+   await tracker.monitorPermission();
+   assert.equal(tracker.denied,true);
+   change('granted');change('granted');assert.equal(n,1);
+   change('denied');assert.equal(tracker.watchId,null);
+   visible=false;change('granted');assert.equal(n,1);
+   visible=true;tracker.handleVisibilityChange();assert.equal(n,2);
+   await tracker.stop();change('denied');change('granted');assert.equal(n,2);
+ }finally{
+   if(prev)Object.defineProperty(globalThis,'navigator',prev);else delete globalThis.navigator;
+ }
+});

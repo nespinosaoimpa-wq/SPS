@@ -130,7 +130,13 @@ export default function AdminDashboard() {
   const [pathData, setPathData] = useState<[number, number][]>([]);
   const audioRef = React.useRef<HTMLAudioElement | null>(null);
 
+  const emergencyRef = React.useRef<any>(null);
+  useEffect(()=>()=>{emergencyRef.current=null;photoCache.current.clear();},[]);
   const handleEmergencyTrigger = useCallback(async (entry: any) => {
+    if(entry.id && emergencyRef.current?.id===entry.id)return;
+    emergencyRef.current=entry;
+    setActiveEmergency(entry);
+    try { startCrazyHombreVivoAlarm(); } catch { /* El aviso visual sigue disponible. */ }
     let enriched = { ...entry };
     const targetOpId = entry.operator_id || entry.resource_id;
 
@@ -138,14 +144,14 @@ export default function AdminDashboard() {
       try {
         const { data: resData } = await supabase
           .from('resources')
-          .select('id, name, avatar_url, phone, contact_phone, current_objective_id')
+          .select('id, name, avatar_url, phone, current_objective_id')
           .eq('id', targetOpId)
           .maybeSingle();
 
         if (resData) {
           enriched.operator_photo = resData.avatar_url;
           enriched.resource_name = resData.name || entry.resource_name || 'Operador';
-          enriched.operator_phone = resData.phone || resData.contact_phone || null;
+          enriched.operator_phone = resData.phone || null;
 
           if (resData.current_objective_id) {
             const { data: objData } = await supabase
@@ -170,10 +176,8 @@ export default function AdminDashboard() {
       } catch (e) {}
     }
 
+    if(emergencyRef.current!==entry)return;
     setActiveEmergency(enriched);
-    
-    // Web Audio API Continuous Tactical Siren Loop
-    startCrazyHombreVivoAlarm();
 
     // Fallback Audio File
     if (!audioRef.current) {
@@ -195,6 +199,7 @@ export default function AdminDashboard() {
   }, []);
 
   const handleAcknowledgeEmergency = () => {
+    emergencyRef.current=null;
     setActiveEmergency(null);
     stopCrazyHombreVivoAlarm();
     if (audioRef.current) {
@@ -678,6 +683,8 @@ export default function AdminDashboard() {
     return () => window.removeEventListener('resize', checkMobile);
   }, []);
 
+  const objectivesRef = React.useRef(data.objectives);
+  useEffect(()=>{objectivesRef.current=data.objectives;},[data.objectives]);
   const resourcesRef = React.useRef(data.resources);
   useEffect(() => {
     resourcesRef.current = data.resources;
@@ -774,44 +781,37 @@ export default function AdminDashboard() {
           }
         }
       })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'alarms' }, async (payload) => {
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'alarms' }, (payload) => {
+        const alarm = payload.new as any;
         if (payload.eventType === 'INSERT') {
-          const alarm = payload.new as any;
-          const { data: res } = alarm.operator_id 
-            ? await supabase.from('resources').select('name').eq('id', alarm.operator_id).maybeSingle()
-            : { data: null };
-
-          const enrichedAlarm = {
+          const res = resourcesRef.current?.find((r:any)=>r.id===alarm.operator_id);
+          const system = alarm.triggered_by==='system_scheduler' || alarm.alarm_type==='cobertura_pendiente';
+          const site = system && alarm.objective_id
+            ? objectivesRef.current?.find((o:any)=>o.id===alarm.objective_id) : null;
+          const critical = alarm.status==='active' || alarm.alarm_type==='sos_panic' ||
+            alarm.alarm_type==='panico' || alarm.severity==='critica' || alarm.alarm_type==='hombre_vivo_sin_respuesta';
+          const item = {
             ...alarm,
-            resource_name: res?.name || alarm.operator_name || 'Operador',
+            resource_name: system ? 'Sistema' : res?.name || alarm.operator_name || 'Operador',
+            resource_id: alarm.resource_id || (system ? undefined : alarm.triggered_by),
+            entry_type: alarm.alarm_type==='panico' ? 'emergencia' : alarm.alarm_type || 'alerta',
             content: alarm.message || alarm.content || 'Alerta activada',
-            urgency: alarm.severity === 'critica' ? 'critica' : 'alta'
+            latitude: site?.latitude ?? alarm.latitude ?? alarm.operator_latitude,
+            longitude: site?.longitude ?? alarm.longitude ?? alarm.operator_longitude,
+            urgency: critical ? 'critica' : 'alta',
+            created_at: alarm.created_at || new Date().toISOString()
           };
-
-          if (alarm.alarm_type === 'sos_panic' || alarm.severity === 'critica' || alarm.alarm_type === 'hombre_vivo_sin_respuesta') {
-            handleEmergencyTrigger(enrichedAlarm);
-          } else {
-            setNewIncidentNotification(enrichedAlarm);
-            setTimeout(() => setNewIncidentNotification(null), 8000);
+          if(critical)void handleEmergencyTrigger(item);
+          else {
+            setNewIncidentNotification(item);
+            setTimeout(()=>setNewIncidentNotification(null),8000);
           }
-
-          if (alarm.latitude && alarm.longitude) {
-            setData((prev: any) => ({
-              ...prev,
-              recentIncidents: [enrichedAlarm, ...(prev.recentIncidents || [])].slice(0, 15)
-            }));
+          if(item.latitude!=null && item.longitude!=null){
+            setData((prev:any)=>({...prev,recentIncidents:[item,...(prev.recentIncidents||[]).filter((i:any)=>i.id!==item.id)].slice(0,100)}));
           }
-        } else if (payload.eventType === 'UPDATE') {
-          const updated = payload.new as any;
-          if (['resolved', 'resuelto', 'acknowledged'].includes(updated.status)) {
-            if (activeEmergency?.id === updated.id) {
-              handleAcknowledgeEmergency();
-            }
-            setData((prev: any) => ({
-              ...prev,
-              recentIncidents: (prev.recentIncidents || []).filter((inc: any) => inc.id !== updated.id)
-            }));
-          }
+        } else if (payload.eventType==='UPDATE' && ['resolved','resuelto','acknowledged'].includes(alarm.status)){
+          if(alarm.id && emergencyRef.current?.id===alarm.id)handleAcknowledgeEmergency();
+          setData((prev:any)=>({...prev,recentIncidents:(prev.recentIncidents||[]).filter((i:any)=>i.id!==alarm.id)}));
         }
       })
       .on('postgres_changes', { event: '*', schema: 'public', table: 'incidents' }, async (payload) => {
@@ -975,61 +975,6 @@ export default function AdminDashboard() {
               recentIncidents: (prev.recentIncidents || []).filter((inc: any) => inc.id !== updated.id)
             }));
           }
-        }
-      })
-      // ═══ ALARMS TABLE (panic, geofence, SOS) ═══
-      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'alarms' }, async (payload) => {
-        const newAlarm = payload.new as any;
-        if (newAlarm && newAlarm.status === 'active') {
-          let resourceName = newAlarm.operator_name || 'Operador';
-          let latitude = newAlarm.latitude || newAlarm.operator_latitude;
-          let longitude = newAlarm.longitude || newAlarm.operator_longitude;
-
-          if (newAlarm.triggered_by === 'system_scheduler' || newAlarm.alarm_type === 'cobertura_pendiente') {
-            resourceName = 'Sistema';
-            
-            // Try to find the objective coordinates in our local state data
-            if (newAlarm.objective_id && data.objectives) {
-              const obj = data.objectives.find((o: any) => o.id === newAlarm.objective_id);
-              if (obj) {
-                latitude = obj.latitude;
-                longitude = obj.longitude;
-              }
-            }
-          }
-
-          const enrichedAlert = {
-            ...newAlarm,
-            entry_type: newAlarm.alarm_type === 'panico' ? 'emergencia' : (newAlarm.alarm_type || 'alerta'),
-            content: newAlarm.message || 'Alerta activada por operador',
-            resource_name: resourceName,
-            resource_id: newAlarm.triggered_by,
-            latitude: latitude,
-            longitude: longitude,
-            urgency: 'critica',
-            created_at: newAlarm.created_at || new Date().toISOString()
-          };
-
-          // Add to map incidents for immediate visual feedback
-          if (enrichedAlert.latitude && enrichedAlert.longitude) {
-            setData((prev: any) => ({
-              ...prev,
-              recentIncidents: [enrichedAlert, ...(prev.recentIncidents || [])].slice(0, 20)
-            }));
-          }
-
-          // Trigger emergency overlay
-          handleEmergencyTrigger(enrichedAlert);
-        }
-      })
-      .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'alarms' }, (payload) => {
-        const updated = payload.new as any;
-        if (updated.status === 'acknowledged' || updated.status === 'resolved') {
-          // Remove resolved alarms from map incidents
-          setData((prev: any) => ({
-            ...prev,
-            recentIncidents: (prev.recentIncidents || []).filter((inc: any) => inc.id !== updated.id)
-          }));
         }
       })
       .subscribe();
